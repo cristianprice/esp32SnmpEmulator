@@ -16,6 +16,7 @@ void  mib_view_free(mib_view_t *v);
 /* Rebuild the active view from the live config (config listener). */
 void  mib_apply(void);
 const struct snmp_mib *mib_enterprise(void);
+const struct snmp_mib *mib_mib2(void);        /* lwIP MIB-II with config overrides */
 int   mib_instance_count(void);
 
 /* "temperature", "portTable.portStatus[2]", "portTable.portDescr[\"a\",3]" or a dotted OID */

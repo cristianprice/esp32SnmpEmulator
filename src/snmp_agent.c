@@ -51,6 +51,7 @@ static struct snmp_obj_id s_ent_oid;
 static volatile int s_port = 161;
 static volatile bool s_rebind;
 static bool s_req_rw = true;   /* set per request by the receive loop */
+static bool s_req_v3;
 
 static const struct snmp_mib *s_mibs[4];
 
@@ -243,6 +244,7 @@ static void peek_request(struct pbuf *p)
 {
     static uint8_t buf[1500];
     s_req_rw = true;
+    s_req_v3 = false;
     u16_t len = pbuf_copy_partial(p, buf, sizeof(buf), 0);
     ber_r_t r, msg, gd, spr, usm;
     int64_t ver;
@@ -250,6 +252,7 @@ static void peek_request(struct pbuf *p)
     size_t splen, slen;
     ber_r_init(&r, buf, len);
     if (!ber_enter(&r, 0x30, &msg) || !ber_get_int(&msg, &ver) || ver != 3) return;
+    s_req_v3 = true;
     s_req_rw = false;   /* v3: deny writes unless the user is rw */
     int64_t tmp;
     if (!ber_enter(&msg, 0x30, &gd) || !ber_get_str(&msg, 0x04, &sp, &splen)) return;
@@ -298,7 +301,12 @@ static void snmp_task(void *arg)
         if (netconn_recv(conn, &buf) == ERR_OK) {
             cfg_lock();
             peek_request(buf->p);
+            /* lwIP checks v3 SETs against the write community (it copies the read community into
+             * v3 requests) and silently drops early non-USM errors, so let v3 SETs pass here;
+             * per-user ro/rw is enforced in the MIB set_test via snmp_agent_request_can_write(). */
+            if (s_req_v3) snmp_set_community_write(s_comm_read);
             snmp_receive(conn, buf->p, &buf->addr, buf->port);
+            if (s_req_v3) snmp_set_community_write(s_comm_write);
             cfg_unlock();
             netbuf_delete(buf);
         }
@@ -320,7 +328,7 @@ void snmp_agent_start(void)
     apply_config(CFG_CH_ALL);
     cfg_add_listener(apply_config);
 
-    s_mibs[0] = &mib2;
+    s_mibs[0] = mib_mib2();
     s_mibs[1] = &snmpframeworkmib;
     s_mibs[2] = &snmpusmmib;
     s_mibs[3] = mib_enterprise();

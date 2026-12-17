@@ -10,7 +10,7 @@ void events_set_sink(ev_sink_t sink) { s_sink = sink; }
 
 void events_post(ev_type_t type, const char *fmt, ...)
 {
-    char text[64];
+    char text[160];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);

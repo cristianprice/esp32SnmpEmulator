@@ -1,28 +1,14 @@
-#include <stdio.h>
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_netif.h"
+#include "esp_event.h"
 #include "nvs_flash.h"
-#include "esp_littlefs.h"
+#include "config_store.h"
+#include "events.h"
+#include "snmp_agent.h"
+#include "net.h"
 
 static const char *TAG = "main";
-
-static esp_err_t mount_storage(void)
-{
-    esp_vfs_littlefs_conf_t conf = {
-        .base_path = "/littlefs",
-        .partition_label = "littlefs",
-        .format_if_mount_failed = false,
-    };
-    esp_err_t err = esp_vfs_littlefs_register(&conf);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "LittleFS mount failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    size_t total = 0, used = 0;
-    esp_littlefs_info(conf.partition_label, &total, &used);
-    ESP_LOGI(TAG, "LittleFS mounted: %u/%u bytes used", (unsigned)used, (unsigned)total);
-    return ESP_OK;
-}
 
 void app_main(void)
 {
@@ -32,12 +18,12 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    if (mount_storage() == ESP_OK) {
-        FILE *f = fopen("/littlefs/config.json", "r");
-        ESP_LOGI(TAG, "config.json %s", f ? "found" : "missing");
-        if (f) fclose(f);
-    }
-
-    ESP_LOGI(TAG, "esp32SnmpEmulator skeleton up");
+    cfg_init();
+    net_start();
+    snmp_agent_netif_init();
+    snmp_agent_start();
+    ESP_LOGI(TAG, "esp32SnmpEmulator up (config from %s)", cfg_source());
 }

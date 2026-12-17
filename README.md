@@ -10,6 +10,7 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
   - v1, v2c and v3 (USM: MD5/SHA auth, DES/AES-128 privacy).
   - MIB-II (system, interfaces, ip, icmp, tcp, udp, snmp) plus SNMPv2 framework/USM MIBs.
   - Custom enterprise **scalars and tables** defined in JSON.
+  - **MIB-II overrides:** any MIB-II scalar or table can be replaced with simulated content (for example a fake ifTable). The LLM sets these via MCP. Over SNMP they are read-only. Objects without an override keep showing live data.
   - SNMP SET supported on `rw` objects. Changes stay in RAM only.
   - Per-user read-only/read-write access for v3 users.
 - **Traps / informs** (v1, v2c, v3) are sent **only** when the LLM calls the `send_trap` MCP tool. The receivers are given in each call, and nothing is sent automatically.
@@ -53,7 +54,7 @@ Main sections:
 |---|---|
 | `device` | sysName / sysLocation / sysContact |
 | `agent` | UDP port, enterprise OID, allowed versions, communities, v3 engine ID and users |
-| `mib` | exported enterprise `scalars` and `tables` (columns, index, rows, values) |
+| `mib` | exported `scalars` and `tables` (columns, index, rows, values): enterprise objects plus MIB-II overrides |
 | `display`, `logging`, `mcp` | OLED settings, log levels, MCP port |
 
 Example scalar and table (see `data/config.json`):
@@ -69,6 +70,20 @@ Example scalar and table (see `data/config.json`):
     "rows": [ { "portIndex": 1, "portDescr": "uplink" } ] }
 ]
 ```
+
+### MIB-II overrides
+
+A scalar or table in `mib` whose OID is under `1.3.6.1.2.1` replaces that MIB-II object. Its live instances are hidden, and only the configured content is served. Overrides are read-only over SNMP (`access` cannot be `rw`), but the LLM can edit them through MCP. Tables can use `"raw_index": true`; each row then gives its instance suffix in `_index`, so no index columns need to be defined:
+
+```json
+{ "name": "ifTable", "oid": "1.3.6.1.2.1.2.2", "raw_index": true,
+  "columns": [ { "id": 1, "name": "ifIndex", "type": "integer", "access": "ro" },
+               { "id": 2, "name": "ifDescr", "type": "octet_string", "access": "ro" } ],
+  "rows": [ { "_index": "1", "ifIndex": 1, "ifDescr": "GigabitEthernet0/1" },
+            { "_index": "10", "ifIndex": 10, "ifDescr": "Vlan10" } ] }
+```
+
+Remove the entry to restore the live object. To reference a raw-index cell in MCP calls, put the suffix in brackets, e.g. `ifTable.ifDescr[10]`.
 
 Supported types: `integer`, `octet_string`, `oid`, `ipaddress`, `counter32`, `gauge32`, `timeticks`, `counter64`.
 

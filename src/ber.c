@@ -7,6 +7,11 @@
 
 bool oid_parse(const char *str, snmp_oid_t *out)
 {
+    return oid_parse_suffix(str, out) && out->len >= 2;
+}
+
+bool oid_parse_suffix(const char *str, snmp_oid_t *out)
+{
     out->len = 0;
     if (!str) return false;
     const char *p = str;
@@ -25,7 +30,7 @@ bool oid_parse(const char *str, snmp_oid_t *out)
             return false;
         }
     }
-    return out->len >= 2;
+    return out->len >= 1;
 }
 
 int oid_format(const snmp_oid_t *oid, char *buf, size_t cap)

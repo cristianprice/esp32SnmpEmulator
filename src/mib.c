@@ -5,6 +5,8 @@
 #include "esp_log.h"
 #include "lwip/apps/snmp.h"
 #include "lwip/apps/snmp_core.h"
+#include "snmp_core_priv.h"
+#include "lwip/apps/snmp_mib2.h"
 #include "mib.h"
 #include "mib_value.h"
 #include "config_store.h"
@@ -37,7 +39,12 @@ struct mib_view {
     int n, cap;
     uint32_t *pool;
     size_t pool_used, pool_cap;
+    snmp_oid_t *ovr;       /* MIB-II objects overridden by config (scalar or table OIDs) */
+    int novr;
 };
+
+static const snmp_oid_t MIB2_PREFIX = { .len = 6, .v = {1, 3, 6, 1, 2, 1} };
+static bool in_mib2(const snmp_oid_t *o) { return oid_is_prefix(&MIB2_PREFIX, o); }
 
 static mib_view_t *s_view;
 static u32_t s_base[SNMP_MAX_OID_LEN];
@@ -49,6 +56,7 @@ void mib_view_free(mib_view_t *v)
     if (!v) return;
     free(v->inst);
     free(v->pool);
+    free(v->ovr);
     free(v);
 }
 
@@ -145,9 +153,11 @@ static bool parse_obj_oid(const cJSON *o, const snmp_oid_t *base, snmp_oid_t *oi
 {
     const char *s = str_of(o, "oid", NULL);
     if (!s || !oid_parse(s, oid)) { snprintf(err, n, "%s.oid: must be a dotted OID", ctx); return false; }
-    if (oid->len <= base->len || !oid_is_prefix(base, oid)) {
+    bool ent = oid->len > base->len && oid_is_prefix(base, oid);
+    bool m2 = oid->len >= MIB2_PREFIX.len + 2 && in_mib2(oid);
+    if (!ent && !m2) {
         char b[160]; oid_format(base, b, sizeof(b));
-        snprintf(err, n, "%s.oid: must be below enterprise_oid %s", ctx, b);
+        snprintf(err, n, "%s.oid: must be below enterprise_oid %s or override a MIB-II object (1.3.6.1.2.1.<group>.<object>)", ctx, b);
         return false;
     }
     if (oid->len > SNMP_MAX_OID_LEN - 4) { snprintf(err, n, "%s.oid: too long", ctx); return false; }
@@ -179,7 +189,9 @@ static bool reserved_overlap(const snmp_oid_t *base)
 bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
 {
     mib_view_t *v = calloc(1, sizeof(*v));
-    if (!v) { snprintf(err, n, "out of memory"); return false; }
+    /* object OIDs for overlap checks (heap: ~28 KB) */
+    snmp_oid_t *objs = malloc(sizeof(snmp_oid_t) * (MAX_SCALARS + MAX_TABLES));
+    if (!v || !objs) { free(v); free(objs); snprintf(err, n, "out of memory"); return false; }
     const cJSON *agent = cJSON_GetObjectItemCaseSensitive(root, "agent");
     if (!oid_parse(str_of(agent, "enterprise_oid", DEFAULT_ENTERPRISE), &v->base) || v->base.len < 5)
         ERR("agent.enterprise_oid: invalid OID");
@@ -195,8 +207,6 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
     if (cJSON_GetArraySize(scalars) > MAX_SCALARS) ERR("mib.scalars: at most %d", MAX_SCALARS);
     if (cJSON_GetArraySize(tables) > MAX_TABLES) ERR("mib.tables: at most %d", MAX_TABLES);
 
-    /* object OIDs for overlap checks */
-    snmp_oid_t objs[MAX_SCALARS + MAX_TABLES];
     const char *names[MAX_SCALARS + MAX_TABLES];
     int nobj = 0;
     char ctx[48];
@@ -214,13 +224,14 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
         if (!type) ERR("%s.type: integer|gauge32|counter32|counter64|timeticks|octet_string|oid|ipaddress", ctx);
         const char *acc = str_of(s, "access", "ro");
         if (strcmp(acc, "ro") && strcmp(acc, "rw")) ERR("%s.access: ro|rw", ctx);
+        if (in_mib2(&oid) && !strcmp(acc, "rw")) ERR("%s.access: MIB-II objects are read-only over SNMP (edit them via MCP)", ctx);
         cJSON *val = cJSON_GetObjectItemCaseSensitive(s, "value");
         uint8_t raw[MIBV_MAX_LEN]; uint16_t len; char verr[96];
         if (!val) ERR("%s.value: required", ctx);
         if (!mibv_from_json(type, val, raw, sizeof(raw), &len, verr, sizeof(verr))) ERR("%s.value: %s", ctx, verr);
         objs[nobj] = oid; names[nobj++] = name;
         oid_append(&oid, 0);
-        if (!view_add(v, &oid, type, !strcmp(acc, "rw"), false, (cJSON *)s, "value")) ERR("too many MIB instances (max %d)", MAX_INSTANCES);
+        if (!view_add(v, &oid, type, !strcmp(acc, "rw") && !in_mib2(&oid), false, (cJSON *)s, "value")) ERR("too many MIB instances (max %d)", MAX_INSTANCES);
         i++;
     }
 
@@ -252,6 +263,7 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
             if (!ctype[c]) ERR("%s.type: invalid type", cctx);
             const char *acc = str_of(col, "access", "ro");
             if (strcmp(acc, "na") && strcmp(acc, "ro") && strcmp(acc, "rw")) ERR("%s.access: na|ro|rw", cctx);
+            if (in_mib2(&toid) && !strcmp(acc, "rw")) ERR("%s.access: MIB-II objects are read-only over SNMP (edit them via MCP)", cctx);
             for (int k = 0; k < c; k++) {
                 if (cJSON_GetObjectItemCaseSensitive(colv[k], "id")->valueint == id->valueint) ERR("%s.id: duplicate column id", cctx);
                 if (!strcmp(str_of(colv[k], "name", ""), str_of(col, "name", ""))) ERR("%s.name: duplicate column name", cctx);
@@ -260,8 +272,11 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
         }
 
         const cJSON *idx = cJSON_GetObjectItemCaseSensitive(t, "index");
-        int nidx = cJSON_GetArraySize(idx);
-        if (!cJSON_IsArray(idx) || nidx < 1 || nidx > MAX_INDEXES) ERR("%s.index: 1..%d column names required", ctx, MAX_INDEXES);
+        bool raw_index = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "raw_index"));
+        int nidx = raw_index ? 0 : cJSON_GetArraySize(idx);
+        if (raw_index && idx) ERR("%s: use either index or raw_index", ctx);
+        if (!raw_index && (!cJSON_IsArray(idx) || nidx < 1 || nidx > MAX_INDEXES))
+            ERR("%s.index: 1..%d column names required (or raw_index: true)", ctx, MAX_INDEXES);
         int idxcol[MAX_INDEXES];
         int k = 0;
         const cJSON *ix;
@@ -277,6 +292,7 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
         }
         const cJSON *impl = cJSON_GetObjectItemCaseSensitive(t, "implied");
         bool implied = cJSON_IsTrue(impl);
+        if (implied && raw_index) ERR("%s.implied: not used with raw_index", ctx);
         if (implied && ctype[idxcol[nidx - 1]] != ASN_OCTET_STR && ctype[idxcol[nidx - 1]] != ASN_OID)
             ERR("%s.implied: last index must be octet_string or oid", ctx);
 
@@ -290,6 +306,10 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
             snprintf(rctx, sizeof(rctx), "%s.rows[%d]", ctx, r);
             if (!cJSON_IsObject(row)) ERR("%s: must be an object", rctx);
             snmp_oid_t index = { .len = 0 };
+            if (raw_index) {
+                const char *ri = str_of(row, "_index", NULL);
+                if (!ri || !oid_parse_suffix(ri, &index) || index.len < 1) ERR("%s._index: dotted instance suffix required (e.g. \"192.168.1.10\" or \"1\")", rctx);
+            }
             for (k = 0; k < nidx; k++) {
                 const cJSON *col_ = colv[idxcol[k]];
                 const char *cname = str_of(col_, "name", "");
@@ -301,6 +321,7 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
             /* every member must be a known column with a valid value */
             const cJSON *cell;
             cJSON_ArrayForEach(cell, row) {
+                if (raw_index && !strcmp(cell->string, "_index")) continue;
                 int m;
                 for (m = 0; m < ncols; m++) if (!strcmp(str_of(colv[m], "name", ""), cell->string)) break;
                 if (m == ncols) ERR("%s.%s: unknown column", rctx, cell->string);
@@ -319,7 +340,7 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
                 const cJSON *cn = cJSON_GetObjectItemCaseSensitive(colv[m], "name");
                 bool is_index = false;
                 for (int q = 0; q < nidx; q++) is_index |= (idxcol[q] == m);
-                if (!view_add(v, &inst, ctype[m], !strcmp(acc, "rw"), is_index, (cJSON *)row, cn->valuestring))
+                if (!view_add(v, &inst, ctype[m], !strcmp(acc, "rw") && !in_mib2(&toid), is_index, (cJSON *)row, cn->valuestring))
                     ERR("too many MIB instances (max %d)", MAX_INSTANCES);
             }
             r++;
@@ -336,6 +357,12 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
         }
     }
 
+    for (int a = 0; a < nobj; a++) {
+        if (!in_mib2(&objs[a])) continue;
+        if (!v->ovr && !(v->ovr = malloc(sizeof(snmp_oid_t) * nobj))) ERR("out of memory");
+        v->ovr[v->novr++] = objs[a];
+    }
+
     s_sort_view = v;
     if (v->n) qsort(v->inst, v->n, sizeof(inst_t), cmp_inst);
     for (int a = 1; a < v->n; a++) {
@@ -347,10 +374,12 @@ bool mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n)
         }
     }
 
+    free(objs);
     if (out) *out = v;
     else mib_view_free(v);
     return true;
 fail:
+    free(objs);
     mib_view_free(v);
     return false;
 }
@@ -420,6 +449,8 @@ static snmp_err_t ent_set_value(struct snmp_node_instance *ni, u16_t len, void *
 static void fill_instance(struct snmp_node_instance *ni, int idx)
 {
     const inst_t *in = &s_view->inst[idx];
+    ni->release_instance = NULL;
+    ni->reference_len = 0;
     ni->asn1_type = in->type;
     ni->access = in->rw ? SNMP_NODE_INSTANCE_READ_WRITE : SNMP_NODE_INSTANCE_READ_ONLY;
     ni->get_value = ent_get_value;
@@ -451,6 +482,8 @@ static snmp_err_t ent_get_next_instance(const u32_t *root_oid, u8_t root_oid_len
     int idx = find_next(full, len);
     if (idx < 0) return SNMP_ERR_NOSUCHINSTANCE;
     const inst_t *in = &s_view->inst[idx];
+    if (in->len <= root_oid_len || cmp_raw(s_view->pool + in->off, root_oid_len, root_oid, root_oid_len) != 0)
+        return SNMP_ERR_NOSUCHINSTANCE;   /* next instance belongs to another root */
     snmp_oid_assign(&ni->instance_oid, s_view->pool + in->off + root_oid_len, (u8_t)(in->len - root_oid_len));
     fill_instance(ni, idx);
     return SNMP_ERR_NOERROR;
@@ -465,6 +498,147 @@ static const struct snmp_leaf_node s_ent_node = {
 static struct snmp_mib s_ent_mib = { .base_oid = s_base, .base_oid_len = 0, .root_node = &s_ent_node.node };
 
 const struct snmp_mib *mib_enterprise(void) { return &s_ent_mib; }
+
+/* ---------- MIB-II proxy ----------
+ * Registered at 1.3.6.1.2.1 instead of lwIP's mib2. Objects overridden in config (mib.scalars /
+ * mib.tables with MIB-II OIDs) are served from the view; everything else is forwarded to lwIP's
+ * real MIB-II tree (live netif/IP/TCP/UDP data), with real instances inside overridden objects hidden. */
+
+static bool overridden(const uint32_t *oid, int len)
+{
+    for (int i = 0; s_view && i < s_view->novr; i++) {
+        const snmp_oid_t *o = &s_view->ovr[i];
+        if (len >= o->len && cmp_raw(o->v, o->len, oid, o->len) == 0) return true;
+    }
+    return false;
+}
+
+static void clear_instance(struct snmp_node_instance *ni)
+{
+    ni->asn1_type = 0;
+    ni->access = SNMP_NODE_INSTANCE_NOT_ACCESSIBLE;
+    ni->get_value = NULL;
+    ni->set_test = NULL;
+    ni->set_value = NULL;
+    ni->release_instance = NULL;
+    ni->reference.ptr = NULL;
+    ni->reference_len = 0;
+}
+
+static void release(struct snmp_node_instance *ni)
+{
+    if (ni->release_instance) ni->release_instance(ni);
+    ni->release_instance = NULL;
+}
+
+/* Next real (lwIP) instance after oid that is not hidden by an override; ni is left filled. */
+static bool real_next(const u32_t *oid, u8_t oid_len, struct snmp_node_instance *ni, struct snmp_obj_id *res)
+{
+    struct snmp_obj_id node_oid;
+    u8_t inst_len;
+    const struct snmp_node *mn = snmp_mib_tree_resolve_exact(&mib2, oid, oid_len, &inst_len);
+    if (mn) {
+        snmp_oid_assign(&node_oid, oid, oid_len - inst_len);
+        snmp_oid_assign(&ni->instance_oid, oid + (oid_len - inst_len), inst_len);
+    } else {
+        mn = snmp_mib_tree_resolve_next(&mib2, oid, oid_len, &node_oid);
+        ni->instance_oid.len = 0;
+    }
+    while (mn) {
+        clear_instance(ni);
+        ni->node = mn;
+        if (((const struct snmp_leaf_node *)(const void *)mn)->get_next_instance(node_oid.id, node_oid.len, ni) == SNMP_ERR_NOERROR) {
+            struct snmp_obj_id full;
+            snmp_oid_assign(&full, node_oid.id, node_oid.len);
+            snmp_oid_append(&full, ni->instance_oid.id, ni->instance_oid.len);
+            if (!overridden(full.id, full.len)) {
+                *res = full;
+                return true;
+            }
+            release(ni);   /* hidden: ask the same node for its next instance */
+            continue;
+        }
+        release(ni);
+        struct snmp_obj_id tmp;
+        mn = snmp_mib_tree_resolve_next(&mib2, node_oid.id, node_oid.len, &tmp);
+        if (mn) {
+            node_oid = tmp;
+            ni->instance_oid.len = 0;
+        }
+    }
+    return false;
+}
+
+static const struct snmp_leaf_node s_mib2_node;
+
+static snmp_err_t mib2_get_instance(const u32_t *root_oid, u8_t root_oid_len, struct snmp_node_instance *ni)
+{
+    uint32_t full[SNMP_MAX_OBJ_ID_LEN];
+    int len = root_oid_len + ni->instance_oid.len;
+    if (len > SNMP_MAX_OBJ_ID_LEN) return SNMP_ERR_NOSUCHINSTANCE;
+    memcpy(full, root_oid, root_oid_len * 4u);
+    memcpy(full + root_oid_len, ni->instance_oid.id, ni->instance_oid.len * 4u);
+    if (overridden(full, len)) {
+        int idx = find_exact(full, len);
+        if (idx < 0) return SNMP_ERR_NOSUCHINSTANCE;
+        fill_instance(ni, idx);
+        return SNMP_ERR_NOERROR;
+    }
+    u8_t inst_len;
+    const struct snmp_node *mn = snmp_mib_tree_resolve_exact(&mib2, full, (u8_t)len, &inst_len);
+    if (!mn || mn->node_type == SNMP_NODE_TREE) return SNMP_ERR_NOSUCHOBJECT;
+    ni->node = mn;
+    snmp_oid_assign(&ni->instance_oid, full + (len - inst_len), inst_len);
+    snmp_err_t r = ((const struct snmp_leaf_node *)(const void *)mn)->get_instance(full, (u8_t)(len - inst_len), ni);
+    /* lwIP expects instance_oid relative to our root */
+    snmp_oid_assign(&ni->instance_oid, full + root_oid_len, (u8_t)(len - root_oid_len));
+    return r;
+}
+
+static snmp_err_t mib2_get_next_instance(const u32_t *root_oid, u8_t root_oid_len, struct snmp_node_instance *ni)
+{
+    uint32_t cur[SNMP_MAX_OBJ_ID_LEN];
+    int len = root_oid_len + ni->instance_oid.len;
+    if (len > SNMP_MAX_OBJ_ID_LEN) len = SNMP_MAX_OBJ_ID_LEN;
+    memcpy(cur, root_oid, root_oid_len * 4u);
+    memcpy(cur + root_oid_len, ni->instance_oid.id, (len - root_oid_len) * 4u);
+
+    struct snmp_obj_id real;
+    bool have_real = real_next(cur, (u8_t)len, ni, &real);
+
+    int idx = find_next(cur, len);
+    if (idx >= 0) {
+        const inst_t *in = &s_view->inst[idx];
+        if (in->len <= root_oid_len || cmp_raw(s_view->pool + in->off, root_oid_len, root_oid, root_oid_len) != 0) idx = -1;
+    }
+    if (idx >= 0 && have_real) {
+        const inst_t *in = &s_view->inst[idx];
+        if (cmp_raw(real.id, real.len, s_view->pool + in->off, in->len) < 0) idx = -1;
+    }
+    if (idx >= 0) {
+        if (have_real) release(ni);
+        const inst_t *in = &s_view->inst[idx];
+        ni->node = &s_mib2_node.node;
+        snmp_oid_assign(&ni->instance_oid, s_view->pool + in->off + root_oid_len, (u8_t)(in->len - root_oid_len));
+        fill_instance(ni, idx);
+        return SNMP_ERR_NOERROR;
+    }
+    if (!have_real) return SNMP_ERR_NOSUCHINSTANCE;
+    snmp_oid_assign(&ni->instance_oid, real.id + root_oid_len, (u8_t)(real.len - root_oid_len));
+    return SNMP_ERR_NOERROR;
+}
+
+static const struct snmp_leaf_node s_mib2_node = {
+    .node = { .node_type = 0x20, .oid = 0 },
+    .get_instance = mib2_get_instance,
+    .get_next_instance = mib2_get_next_instance,
+};
+
+static const u32_t s_mib2_base[] = {1, 3, 6, 1, 2, 1};
+static const struct snmp_mib s_mib2_mib = { .base_oid = s_mib2_base, .base_oid_len = 6, .root_node = &s_mib2_node.node };
+
+const struct snmp_mib *mib_mib2(void) { return &s_mib2_mib; }
+
 int mib_instance_count(void) { return s_view ? s_view->n : 0; }
 
 void mib_apply(void)
@@ -534,6 +708,14 @@ bool mib_resolve_ref(const char *ref, snmp_oid_t *oid, char *err, size_t n)
     size_t alen = (size_t)(close - br - 1);
     if (alen >= sizeof(args)) { snprintf(err, n, "index too long"); return false; }
     memcpy(args, br + 1, alen); args[alen] = 0;
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "raw_index"))) {
+        snmp_oid_t sfx;
+        if (!oid_parse_suffix(args, &sfx)) { snprintf(err, n, "raw index must be a dotted suffix like [192.168.1.10]"); return false; }
+        for (int q = 0; q < sfx.len; q++) {
+            if (!oid_append(oid, sfx.v[q])) { snprintf(err, n, "instance OID too long"); return false; }
+        }
+        return true;
+    }
     const cJSON *idx = cJSON_GetObjectItemCaseSensitive(t, "index");
     int nidx = cJSON_GetArraySize(idx), k = 0;
     bool implied = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(t, "implied"));
@@ -621,7 +803,7 @@ bool mib_set_json(const snmp_oid_t *oid, const cJSON *value, char *err, size_t n
     int idx = find_exact(oid->v, oid->len);
     if (idx < 0) {
         cfg_unlock();
-        snprintf(err, n, "no such enterprise MIB instance (built-in objects are read-only)");
+        snprintf(err, n, "not a configured instance; live MIB-II objects must be overridden first (copy them into the config)");
         return false;
     }
     const inst_t *in = &s_view->inst[idx];

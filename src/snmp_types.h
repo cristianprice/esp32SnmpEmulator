@@ -39,6 +39,7 @@ typedef struct {
 
 /* oid helpers */
 bool oid_parse(const char *str, snmp_oid_t *out);
+bool oid_parse_suffix(const char *str, snmp_oid_t *out);   /* like oid_parse but accepts 1+ arcs */
 int  oid_format(const snmp_oid_t *oid, char *buf, size_t cap);
 int  oid_cmp(const snmp_oid_t *a, const snmp_oid_t *b);
 bool oid_is_prefix(const snmp_oid_t *prefix, const snmp_oid_t *oid);
