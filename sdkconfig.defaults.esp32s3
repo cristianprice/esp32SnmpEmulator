@@ -1,0 +1,11 @@
+# Waveshare ESP32-S3-GEEK (ESP-IDF loads this after sdkconfig.defaults for the esp32s3 target)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_16mb.csv"
+
+# 2 MB embedded quad PSRAM, usable through malloc for large allocations
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
