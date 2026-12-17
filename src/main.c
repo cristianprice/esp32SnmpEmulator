@@ -8,6 +8,7 @@
 #include "snmp_agent.h"
 #include "net.h"
 #include "mcp_server.h"
+#include "ui.h"
 
 static const char *TAG = "main";
 
@@ -23,6 +24,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     cfg_init();
+    ui_start();
     net_start();
     snmp_agent_netif_init();
     snmp_agent_start();

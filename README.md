@@ -2,7 +2,7 @@
 
 Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
 
-> **Status: work in progress.** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender and MCP server work. The OLED UI is still in progress.
+> **Status:** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender, MCP server and OLED UI all work.
 
 ## Features
 
@@ -27,6 +27,21 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 | OLED | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6 |
 | LED / Button | GPIO8 / BOOT (GPIO9) |
 | USB | native USB-Serial-JTAG (`/dev/ttyACM0`) |
+
+### OLED, button and LED
+
+- **Network page** (home screen): mode (`WIFI` + RSSI / `HOTSPOT` + client count / `CONNECTING`), SSID, IP and hostname.
+- **Short press of BOOT** cycles through these pages:
+  - Network
+  - SNMP: packets rx/tx, traps sent/failed, auth failures
+  - Last trap: text and age
+  - System: uptime, free heap, config source, unsaved-changes flag
+- **Returning home:** after 15 s without input the display goes back to the network page.
+- **Mode icon:** the other pages show it top right: `W` = WiFi, `A` = hotspot, `A~` = hotspot while the saved network is retried.
+- **Toasts:** events appear for 3 s (connected, hotspot on, config saved, trap sent/failed, MCP changes...). A press dismisses a toast.
+- **Long press (5 s)** loads the factory defaults **into RAM**. A countdown is shown, and releasing early cancels. Flash is not changed until `save_config`.
+- **LED** blinks on every trap or inform sent.
+- **Display on/off:** set `display.enabled` with `update_config`. The pins and size in `display` are read at boot.
 
 ## Build & flash
 
@@ -160,6 +175,8 @@ src/
   mcp_tools.*      MCP tool registry and implementations
   net.*            WiFi station / hotspot fallback, mDNS
   events.*         event bus -> serial log + OLED
+  ui.*             OLED pages + toasts, BOOT button, LED
+  ssd1306.*        SSD1306 I2C driver, framebuffer, 5x7 font
 data/config.json   default configuration
 partitions.csv     nvs, app, littlefs
 ```
