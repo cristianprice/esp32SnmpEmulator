@@ -129,6 +129,38 @@ static bool one_of(const char *s, const char *const *list)
     return false;
 }
 
+/* agent.communities: [{name, access ro|rw}] (legacy {read, write} object still accepted) */
+static bool validate_communities(const cJSON *comm, char *err, size_t n)
+{
+    if (!comm) return true;
+    if (cJSON_IsObject(comm)) {
+        if (!(opt_string(comm, "read", 32, "agent.communities", err, n) && opt_string(comm, "write", 32, "agent.communities", err, n)))
+            return false;
+        if (strlen(cfg_str_of(comm, "read", "public")) == 0) ERR("agent.communities.read: must not be empty");
+        return true;
+    }
+    if (!cJSON_IsArray(comm)) ERR("agent.communities: must be an array of {name, access}");
+    if (cJSON_GetArraySize(comm) > CFG_MAX_COMMUNITIES) ERR("agent.communities: at most %d communities", CFG_MAX_COMMUNITIES);
+    static const char *const access[] = {"ro", "rw", NULL};
+    int i = 0;
+    const cJSON *c;
+    cJSON_ArrayForEach(c, comm) {
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(c, "name");
+        if (!cJSON_IsObject(c) || !cJSON_IsString(name) || !*name->valuestring || strlen(name->valuestring) > 32)
+            ERR("agent.communities[%d].name: 1..32 chars required", i);
+        for (const char *p = name->valuestring; *p; p++)
+            if (*p < 0x21 || *p > 0x7e) ERR("agent.communities[%d].name: printable ASCII without spaces", i);
+        for (const cJSON *o = comm->child; o != c; o = o->next) {
+            const cJSON *on = cJSON_GetObjectItemCaseSensitive(o, "name");
+            if (cJSON_IsString(on) && !strcmp(on->valuestring, name->valuestring))
+                ERR("agent.communities: duplicate community '%s'", name->valuestring);
+        }
+        if (!one_of(cfg_str_of(c, "access", "ro"), access)) ERR("agent.communities[%d].access: ro|rw", i);
+        i++;
+    }
+    return true;
+}
+
 static bool validate_v3(const cJSON *v3, char *err, size_t n)
 {
     if (!v3) return true;
@@ -208,12 +240,7 @@ bool cfg_validate(const cJSON *root, char *err, size_t n)
                 if (!cJSON_IsString(v) || !one_of(v->valuestring, vl)) ERR("agent.allow_versions: items are v1|v2c|v3");
             }
         }
-        const cJSON *comm;
-        if (!opt_object(sec, "communities", &comm, err, n)) return false;
-        if (comm && !(opt_string(comm, "read", 32, "agent.communities", err, n) &&
-                      opt_string(comm, "write", 32, "agent.communities", err, n)))
-            return false;
-        if (comm && strlen(cfg_str_of(comm, "read", "public")) == 0) ERR("agent.communities.read: must not be empty");
+        if (!validate_communities(cJSON_GetObjectItemCaseSensitive(sec, "communities"), err, n)) return false;
         if (!validate_v3(cJSON_GetObjectItemCaseSensitive(sec, "v3"), err, n)) return false;
     }
 

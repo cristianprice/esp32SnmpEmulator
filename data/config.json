@@ -16,10 +16,16 @@
       "v2c",
       "v3"
     ],
-    "communities": {
-      "read": "public",
-      "write": "private"
-    },
+    "communities": [
+      {
+        "name": "public",
+        "access": "ro"
+      },
+      {
+        "name": "private",
+        "access": "rw"
+      }
+    ],
     "v3": {
       "engine_id": "",
       "users": [

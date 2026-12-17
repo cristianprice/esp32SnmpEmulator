@@ -590,6 +590,8 @@ static snmp_err_t mib2_get_instance(const u32_t *root_oid, u8_t root_oid_len, st
     ni->node = mn;
     snmp_oid_assign(&ni->instance_oid, full + (len - inst_len), inst_len);
     snmp_err_t r = ((const struct snmp_leaf_node *)(const void *)mn)->get_instance(full, (u8_t)(len - inst_len), ni);
+    /* ro communities / v3 users: lwIP's own writable MIB-II objects must refuse SETs too */
+    if (r == SNMP_ERR_NOERROR && !snmp_agent_request_can_write()) ni->access &= ~SNMP_NODE_INSTANCE_ACCESS_WRITE;
     /* lwIP expects instance_oid relative to our root */
     snmp_oid_assign(&ni->instance_oid, full + root_oid_len, (u8_t)(len - root_oid_len));
     return r;

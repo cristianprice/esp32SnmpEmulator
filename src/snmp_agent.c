@@ -42,8 +42,18 @@ static int s_nusers;
 static char s_engine_id[32];
 static uint8_t s_engine_len;
 
-static char s_comm_read[33] = "public";
-static char s_comm_write[33] = "private";
+typedef struct {
+    char name[33];
+    bool rw;
+} community_t;
+
+static community_t s_comms[CFG_MAX_COMMUNITIES];
+static int s_ncomms;
+/* lwIP knows one read and one write community; the receive loop points both at the
+ * community of the current request (or at a value no request can carry). */
+static char s_req_comm[33];
+static const char s_no_comm[] = "\x01";
+static const char s_v3_comm[] = "\x01v3";
 static u8_t s_sysdescr[129], s_sysname[65], s_syscontact[129], s_syslocation[129];
 static u16_t s_sysdescr_len, s_sysname_len, s_syscontact_len, s_syslocation_len;
 static u32_t s_ent_oid_buf[SNMP_MAX_OBJ_ID_LEN];
@@ -205,13 +215,43 @@ static bool version_allowed(const char *v)
     return false;
 }
 
+static void add_community(const char *name, bool rw)
+{
+    if (!name || !*name || s_ncomms >= CFG_MAX_COMMUNITIES) return;
+    strlcpy(s_comms[s_ncomms].name, name, sizeof(s_comms[0].name));
+    s_comms[s_ncomms++].rw = rw;
+}
+
+static void load_communities(void)
+{
+    const cJSON *c = cfg_get("agent.communities");
+    s_ncomms = 0;
+    if (cJSON_IsArray(c)) {
+        const cJSON *i;
+        cJSON_ArrayForEach(i, c) add_community(cfg_str_of(i, "name", ""), !strcmp(cfg_str_of(i, "access", "ro"), "rw"));
+    } else if (cJSON_IsObject(c)) {
+        add_community(cfg_str_of(c, "read", "public"), false);
+        add_community(cfg_str_of(c, "write", ""), true);
+    } else {
+        add_community("public", false);
+        add_community("private", true);
+    }
+}
+
+static const community_t *find_community(const uint8_t *s, size_t len)
+{
+    for (int i = 0; i < s_ncomms; i++) {
+        if (strlen(s_comms[i].name) == len && !memcmp(s_comms[i].name, s, len)) return &s_comms[i];
+    }
+    return NULL;
+}
+
 static void apply_config(unsigned changes)
 {
     if (changes == CFG_CH_VALUES) return;
     cfg_lock();
     if (changes & (CFG_CH_AGENT | CFG_CH_DEVICE)) {
-        strlcpy(s_comm_read, cfg_str("agent.communities.read", "public"), sizeof(s_comm_read));
-        strlcpy(s_comm_write, cfg_str("agent.communities.write", ""), sizeof(s_comm_write));
+        load_communities();
         snmp_v1_enable(version_allowed("v1"));
         snmp_v2c_enable(version_allowed("v2c"));
         snmp_v3_enable(version_allowed("v3"));
@@ -250,8 +290,27 @@ static void peek_request(struct pbuf *p)
     int64_t ver;
     const uint8_t *sp, *s;
     size_t splen, slen;
+    snmp_set_community(s_no_comm);
+    snmp_set_community_write(s_no_comm);
     ber_r_init(&r, buf, len);
-    if (!ber_enter(&r, 0x30, &msg) || !ber_get_int(&msg, &ver) || ver != 3) return;
+    if (!ber_enter(&r, 0x30, &msg) || !ber_get_int(&msg, &ver)) return;
+    if (ver != 3) {
+        s_req_rw = false;
+        if (!ber_get_str(&msg, 0x04, &s, &slen)) return;
+        const community_t *c = find_community(s, slen);
+        if (!c) return;   /* lwIP rejects it as a bad community */
+        strlcpy(s_req_comm, c->name, sizeof(s_req_comm));
+        snmp_set_community(s_req_comm);
+        /* lwIP drops SETs from a non-write community without a reply, so let every known
+         * community through and refuse writes in the MIB set_test (s_req_rw) instead */
+        snmp_set_community_write(s_req_comm);
+        s_req_rw = c->rw;
+        return;
+    }
+    /* v3: lwIP copies the read community into the request and checks it against the write
+     * community for SETs, so make both equal; per-user ro/rw is enforced in the MIB set_test. */
+    snmp_set_community(s_v3_comm);
+    snmp_set_community_write(s_v3_comm);
     s_req_v3 = true;
     s_req_rw = false;   /* v3: deny writes unless the user is rw */
     int64_t tmp;
@@ -301,12 +360,7 @@ static void snmp_task(void *arg)
         if (netconn_recv(conn, &buf) == ERR_OK) {
             cfg_lock();
             peek_request(buf->p);
-            /* lwIP checks v3 SETs against the write community (it copies the read community into
-             * v3 requests) and silently drops early non-USM errors, so let v3 SETs pass here;
-             * per-user ro/rw is enforced in the MIB set_test via snmp_agent_request_can_write(). */
-            if (s_req_v3) snmp_set_community_write(s_comm_read);
             snmp_receive(conn, buf->p, &buf->addr, buf->port);
-            if (s_req_v3) snmp_set_community_write(s_comm_write);
             cfg_unlock();
             netbuf_delete(buf);
         }
@@ -321,8 +375,8 @@ void snmp_agent_start(void)
     snmp_mib2_set_sysname_readonly(s_sysname, &s_sysname_len);
     snmp_mib2_set_syscontact_readonly(s_syscontact, &s_syscontact_len);
     snmp_mib2_set_syslocation_readonly(s_syslocation, &s_syslocation_len);
-    snmp_set_community(s_comm_read);
-    snmp_set_community_write(s_comm_write);
+    snmp_set_community(s_no_comm);
+    snmp_set_community_write(s_no_comm);
     snmp_set_auth_traps_enabled(0);                 /* traps only via MCP send_trap */
     s_ent_oid.len = 0;
     apply_config(CFG_CH_ALL);
