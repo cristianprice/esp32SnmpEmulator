@@ -7,6 +7,7 @@
 #include "events.h"
 #include "snmp_agent.h"
 #include "net.h"
+#include "mcp_server.h"
 
 static const char *TAG = "main";
 
@@ -25,5 +26,6 @@ void app_main(void)
     net_start();
     snmp_agent_netif_init();
     snmp_agent_start();
+    mcp_server_start();
     ESP_LOGI(TAG, "esp32SnmpEmulator up (config from %s)", cfg_source());
 }

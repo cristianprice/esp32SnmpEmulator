@@ -17,7 +17,7 @@ static const char *TAG = "mib";
 
 #define MAX_SCALARS   128
 #define MAX_TABLES    16
-#define MAX_COLUMNS   16
+#define MAX_COLUMNS   24
 #define MAX_ROWS      64
 #define MAX_INDEXES   4
 #define MAX_INSTANCES 2048

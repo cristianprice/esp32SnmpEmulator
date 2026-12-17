@@ -380,7 +380,7 @@ bool cfg_replace(cJSON *candidate, unsigned changes, char *err, size_t n)
     return true;
 }
 
-static void merge_patch(cJSON *target, const cJSON *patch)
+void cfg_json_merge(cJSON *target, const cJSON *patch)
 {
     const cJSON *p;
     cJSON_ArrayForEach(p, patch) {
@@ -393,7 +393,7 @@ static void merge_patch(cJSON *target, const cJSON *patch)
                 if (cJSON_HasObjectItem(target, p->string)) cJSON_ReplaceItemInObjectCaseSensitive(target, p->string, t);
                 else cJSON_AddItemToObject(target, p->string, t);
             }
-            merge_patch(t, p);
+            cfg_json_merge(t, p);
         } else {
             cJSON *dup = cJSON_Duplicate(p, true);
             if (cJSON_HasObjectItem(target, p->string)) cJSON_ReplaceItemInObjectCaseSensitive(target, p->string, dup);
@@ -428,7 +428,7 @@ bool cfg_merge_patch(const char *section, const cJSON *patch, char *err, size_t 
             else cJSON_AddItemToObject(copy, section, target);
         }
     }
-    merge_patch(target, patch);
+    cfg_json_merge(target, patch);
     bool ok = cfg_replace(copy, section_change(section), err, n);
     if (!ok) cJSON_Delete(copy);
     cfg_unlock();

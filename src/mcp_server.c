@@ -1,0 +1,238 @@
+#include <string.h>
+#include <stdlib.h>
+#include "mcp_server.h"
+#include "mcp_tools.h"
+#include "config_store.h"
+#include "events.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_random.h"
+
+static const char *TAG = "mcp";
+
+#define MAX_BODY 16384
+#define LATEST_PROTOCOL "2025-06-18"
+
+static const char *const s_protocols[] = {"2025-06-18", "2025-03-26", "2024-11-05"};
+
+static const char *INSTRUCTIONS =
+    "This device is an SNMP v1/v2c/v3 agent simulator (ESP32-C3). "
+    "All edits change RAM only; call save_config to persist them to flash. "
+    "Enterprise scalars/tables live under the configured enterprise OID; MIB-II (1.3.6.1.2.1) shows live data "
+    "unless an object is overridden - set_value on a MIB-II object or override_mib2 copies it into the config, "
+    "restore_mib2 returns it to live data. Overrides are read-only over SNMP. "
+    "Traps are never sent automatically: use send_trap with explicit receivers. "
+    "Use walk/get_value to verify what an SNMP manager sees.";
+
+static char s_session[33];
+
+static cJSON *rpc_error(const cJSON *id, int code, const char *message)
+{
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "jsonrpc", "2.0");
+    cJSON_AddItemToObject(r, "id", id ? cJSON_Duplicate(id, true) : cJSON_CreateNull());
+    cJSON *e = cJSON_AddObjectToObject(r, "error");
+    cJSON_AddNumberToObject(e, "code", code);
+    cJSON_AddStringToObject(e, "message", message);
+    return r;
+}
+
+static cJSON *rpc_result(const cJSON *id, cJSON *result)
+{
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "jsonrpc", "2.0");
+    cJSON_AddItemToObject(r, "id", cJSON_Duplicate(id, true));
+    cJSON_AddItemToObject(r, "result", result);
+    return r;
+}
+
+static cJSON *tool_call(const cJSON *params)
+{
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(params, "name");
+    const cJSON *args = cJSON_GetObjectItemCaseSensitive(params, "arguments");
+    bool is_error = false;
+    cJSON *out = mcp_tools_call(cJSON_IsString(name) ? name->valuestring : NULL, args, &is_error);
+    char *text = cJSON_PrintUnformatted(out);
+    cJSON *res = cJSON_CreateObject();
+    cJSON *content = cJSON_AddArrayToObject(res, "content");
+    cJSON *c = cJSON_CreateObject();
+    cJSON_AddStringToObject(c, "type", "text");
+    cJSON_AddStringToObject(c, "text", text ? text : "{}");
+    cJSON_AddItemToArray(content, c);
+    if (cJSON_IsObject(out) && !is_error) cJSON_AddItemToObject(res, "structuredContent", out);
+    else cJSON_Delete(out);
+    cJSON_AddBoolToObject(res, "isError", is_error);
+    cJSON_free(text);
+    return res;
+}
+
+/* Returns the response for one JSON-RPC message, or NULL for notifications. */
+static cJSON *handle(const cJSON *req, bool *initialized)
+{
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(req, "id");
+    const cJSON *method = cJSON_GetObjectItemCaseSensitive(req, "method");
+    const cJSON *params = cJSON_GetObjectItemCaseSensitive(req, "params");
+    if (!cJSON_IsObject(req) || !cJSON_IsString(method)) {
+        /* responses from the client (we never send requests) are ignored */
+        if (cJSON_IsObject(req) && (cJSON_HasObjectItem(req, "result") || cJSON_HasObjectItem(req, "error"))) return NULL;
+        return rpc_error(id, -32600, "invalid request");
+    }
+    const char *m = method->valuestring;
+    bool notification = (id == NULL);
+
+    if (!strcmp(m, "initialize")) {
+        const cJSON *pv = cJSON_GetObjectItemCaseSensitive(params, "protocolVersion");
+        const char *ver = LATEST_PROTOCOL;
+        for (size_t i = 0; cJSON_IsString(pv) && i < sizeof(s_protocols) / sizeof(s_protocols[0]); i++) {
+            if (!strcmp(pv->valuestring, s_protocols[i])) ver = s_protocols[i];
+        }
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddStringToObject(r, "protocolVersion", ver);
+        cJSON *caps = cJSON_AddObjectToObject(r, "capabilities");
+        cJSON_AddBoolToObject(cJSON_AddObjectToObject(caps, "tools"), "listChanged", false);
+        cJSON *si = cJSON_AddObjectToObject(r, "serverInfo");
+        cJSON_AddStringToObject(si, "name", "esp32SnmpEmulator");
+        cJSON_AddStringToObject(si, "version", "0.1.0");
+        cJSON_AddStringToObject(r, "instructions", INSTRUCTIONS);
+        *initialized = true;
+        ESP_LOGI(TAG, "initialize (protocol %s)", ver);
+        return notification ? (cJSON_Delete(r), NULL) : rpc_result(id, r);
+    }
+    if (!strncmp(m, "notifications/", 14)) return NULL;
+    if (notification) return NULL;
+    if (!strcmp(m, "ping")) return rpc_result(id, cJSON_CreateObject());
+    if (!strcmp(m, "tools/list")) {
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddItemToObject(r, "tools", mcp_tools_list());
+        return rpc_result(id, r);
+    }
+    if (!strcmp(m, "tools/call")) {
+        if (!cJSON_IsObject(params)) return rpc_error(id, -32602, "params required");
+        return rpc_result(id, tool_call(params));
+    }
+    if (!strcmp(m, "resources/list")) {
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddArrayToObject(r, "resources");
+        return rpc_result(id, r);
+    }
+    if (!strcmp(m, "prompts/list")) {
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddArrayToObject(r, "prompts");
+        return rpc_result(id, r);
+    }
+    ESP_LOGW(TAG, "unknown method %s", m);
+    return rpc_error(id, -32601, "method not found");
+}
+
+static esp_err_t send_json(httpd_req_t *req, cJSON *body)
+{
+    char *s = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!s) return httpd_resp_send_500(req);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t e = httpd_resp_send(req, s, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(s);
+    return e;
+}
+
+static esp_err_t mcp_post(httpd_req_t *req)
+{
+    if (req->content_len > MAX_BODY) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        return httpd_resp_send(req, NULL, 0);
+    }
+    char *buf = malloc(req->content_len + 1);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) { free(buf); return ESP_FAIL; }
+        got += r;
+    }
+    buf[got] = 0;
+    cJSON *in = cJSON_Parse(buf);
+    free(buf);
+    if (!in) {
+        ESP_LOGW(TAG, "malformed JSON-RPC body");
+        return send_json(req, rpc_error(NULL, -32700, "parse error"));
+    }
+
+    bool initialized = false;
+    cJSON *out = NULL;
+    if (cJSON_IsArray(in)) {
+        out = cJSON_CreateArray();
+        const cJSON *m;
+        cJSON_ArrayForEach(m, in) {
+            cJSON *r = handle(m, &initialized);
+            if (r) cJSON_AddItemToArray(out, r);
+        }
+        if (!cJSON_GetArraySize(out)) { cJSON_Delete(out); out = NULL; }
+    } else {
+        out = handle(in, &initialized);
+    }
+    cJSON_Delete(in);
+
+    if (initialized) {
+        snprintf(s_session, sizeof(s_session), "%08lx%08lx%08lx%08lx", (unsigned long)esp_random(),
+                 (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
+        httpd_resp_set_hdr(req, "Mcp-Session-Id", s_session);
+    }
+    if (!out) {
+        httpd_resp_set_status(req, "202 Accepted");
+        return httpd_resp_send(req, NULL, 0);
+    }
+    return send_json(req, out);
+}
+
+static esp_err_t mcp_get(httpd_req_t *req)
+{
+    /* no server-initiated SSE stream */
+    httpd_resp_set_status(req, "405 Method Not Allowed");
+    httpd_resp_set_hdr(req, "Allow", "POST, DELETE");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t mcp_delete(httpd_req_t *req)
+{
+    s_session[0] = 0;
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t root_get(httpd_req_t *req)
+{
+    bool err;
+    cJSON *st = mcp_tools_call("get_status", NULL, &err);
+    cJSON_AddStringToObject(st, "mcp_endpoint", "/mcp");
+    return send_json(req, st);
+}
+
+void mcp_server_start(void)
+{
+    cfg_lock();
+    int port = cfg_int("mcp.port", 80);
+    cfg_unlock();
+
+    httpd_config_t c = HTTPD_DEFAULT_CONFIG();
+    c.server_port = port;
+    c.stack_size = 12288;
+    c.max_open_sockets = 4;
+    c.lru_purge_enable = true;
+    c.recv_wait_timeout = 10;
+    c.send_wait_timeout = 10;
+    httpd_handle_t h = NULL;
+    if (httpd_start(&h, &c) != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP server start failed on port %d", port);
+        events_post(EV_INFO, "MCP START FAIL");
+        return;
+    }
+    static const httpd_uri_t uris[] = {
+        {.uri = "/mcp", .method = HTTP_POST, .handler = mcp_post},
+        {.uri = "/mcp", .method = HTTP_GET, .handler = mcp_get},
+        {.uri = "/mcp", .method = HTTP_DELETE, .handler = mcp_delete},
+        {.uri = "/", .method = HTTP_GET, .handler = root_get},
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(h, &uris[i]);
+    cJSON_Delete(mcp_tools_list());   /* registers the logging listener and validates schemas */
+    ESP_LOGI(TAG, "MCP server on http://<ip>:%d/mcp", port);
+}

@@ -36,6 +36,9 @@ void        cfg_changed(unsigned changes);
 bool        cfg_validate(const cJSON *root, char *err, size_t n);
 /* Validate `candidate` and, if valid, replace the live config (takes ownership on success). */
 bool        cfg_replace(cJSON *candidate, unsigned changes, char *err, size_t n);
+/* RFC 7396 merge patch applied to a copy of the live tree (optionally to one top-level section). */
+bool        cfg_merge_patch(const char *section, const cJSON *patch, char *err, size_t n);
+
 /* RFC 7396 merge of patch into target (no validation). */
 void        cfg_json_merge(cJSON *target, const cJSON *patch);
 
