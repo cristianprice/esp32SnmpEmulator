@@ -3,3 +3,9 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+managed_components/
+sdkconfig.esp32c3
+sdkconfig.esp32c3.old
+sdkconfig.esp32s3geek
+sdkconfig.esp32s3geek.old
+PLAN.md
