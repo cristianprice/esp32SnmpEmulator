@@ -1,0 +1,33 @@
+# Flash / partitions
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Console over native USB (board enumerates as /dev/ttyACM*)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Tasks
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_FREERTOS_HZ=1000
+
+# HTTP server (MCP endpoint) - JSON-RPC bodies and headers can be large
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512
+
+# Networking
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_LOCAL_HOSTNAME="snmpsim"
+
+# LittleFS
+CONFIG_LITTLEFS_MAX_PARTITIONS=1
+
+# SNMPv3 USM crypto (AES-128-CFB, HMAC-MD5/SHA-1/SHA-2 are on by default; DES for legacy usmDESPrivProtocol)
+CONFIG_MBEDTLS_DES_C=y
+
+# Flash write policy: only config.json (on MCP save_config) may be written
+CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=n
+CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+
+# lwIP SNMP agent (MIB-II counters) and runtime-selectable debug logging
+CONFIG_LWIP_STATS=y
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y

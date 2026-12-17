@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "device": {
+    "name": "snmpsim",
+    "location": "lab",
+    "contact": "admin@example.com"
+  },
+  "mcp": {
+    "port": 80
+  },
+  "agent": {
+    "port": 161,
+    "enterprise_oid": "1.3.6.1.4.1.99999",
+    "allow_versions": [
+      "v1",
+      "v2c",
+      "v3"
+    ],
+    "communities": {
+      "read": "public",
+      "write": "private"
+    },
+    "v3": {
+      "engine_id": "",
+      "users": [
+        {
+          "name": "simuser",
+          "auth": "sha",
+          "auth_pass": "authpass123",
+          "priv": "aes128",
+          "priv_pass": "privpass123",
+          "access": "rw"
+        },
+        {
+          "name": "monitor",
+          "auth": "sha",
+          "auth_pass": "monitorpass1",
+          "priv": "none",
+          "priv_pass": "",
+          "access": "ro"
+        }
+      ]
+    }
+  },
+  "mib": {
+    "scalars": [
+      {
+        "name": "temperature",
+        "oid": "1.3.6.1.4.1.99999.1.1",
+        "type": "integer",
+        "access": "ro",
+        "value": 25
+      },
+      {
+        "name": "status",
+        "oid": "1.3.6.1.4.1.99999.1.2",
+        "type": "octet_string",
+        "access": "rw",
+        "value": "ok"
+      }
+    ],
+    "tables": [
+      {
+        "name": "portTable",
+        "oid": "1.3.6.1.4.1.99999.2.1",
+        "index": [
+          "portIndex"
+        ],
+        "columns": [
+          {
+            "id": 1,
+            "name": "portIndex",
+            "type": "integer",
+            "access": "na"
+          },
+          {
+            "id": 2,
+            "name": "portDescr",
+            "type": "octet_string",
+            "access": "ro"
+          },
+          {
+            "id": 3,
+            "name": "portStatus",
+            "type": "integer",
+            "access": "rw"
+          },
+          {
+            "id": 4,
+            "name": "portInOctets",
+            "type": "counter32",
+            "access": "ro"
+          }
+        ],
+        "rows": [
+          {
+            "portIndex": 1,
+            "portDescr": "uplink",
+            "portStatus": 1,
+            "portInOctets": 123456
+          },
+          {
+            "portIndex": 2,
+            "portDescr": "lab",
+            "portStatus": 2,
+            "portInOctets": 0
+          }
+        ]
+      }
+    ]
+  },
+  "display": {
+    "enabled": true,
+    "sda": 5,
+    "scl": 6,
+    "width": 72,
+    "height": 40
+  },
+  "logging": {
+    "level": "info",
+    "levels": {}
+  }
+}

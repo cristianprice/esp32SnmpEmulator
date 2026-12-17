@@ -1,0 +1,378 @@
+/* Glue between lwIP's SNMP agent (compiled from the IDF lwIP tree) and our config. */
+#include <string.h>
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "lwip/api.h"
+#include "lwip/udp.h"
+#include "lwip/tcpip.h"
+#include "lwip/netif.h"
+#include "lwip/snmp.h"
+#include "lwip/apps/snmp.h"
+#include "lwip/apps/snmp_core.h"
+#include "lwip/apps/snmpv3.h"
+#include "lwip/apps/snmp_mib2.h"
+#include "lwip/apps/snmp_threadsync.h"
+#include "lwip/apps/snmp_snmpv2_framework.h"
+#include "lwip/apps/snmp_snmpv2_usm.h"
+#include "snmp_msg.h"
+#include "snmp_agent.h"
+#include "config_store.h"
+#include "mib.h"
+#include "ber.h"
+
+static const char *TAG = "snmp";
+
+#define MAX_USERS 8
+
+typedef struct {
+    char name[33];
+    snmpv3_auth_algo_t auth;
+    snmpv3_priv_algo_t priv;
+    uint8_t auth_key[20];
+    uint8_t priv_key[20];
+    bool rw;
+} v3_user_t;
+
+static v3_user_t s_users[MAX_USERS];
+static int s_nusers;
+static char s_engine_id[32];
+static uint8_t s_engine_len;
+
+static char s_comm_read[33] = "public";
+static char s_comm_write[33] = "private";
+static u8_t s_sysdescr[129], s_sysname[65], s_syscontact[129], s_syslocation[129];
+static u16_t s_sysdescr_len, s_sysname_len, s_syscontact_len, s_syslocation_len;
+static u32_t s_ent_oid_buf[SNMP_MAX_OBJ_ID_LEN];
+static struct snmp_obj_id s_ent_oid;
+static volatile int s_port = 161;
+static volatile bool s_rebind;
+static bool s_req_rw = true;   /* set per request by the receive loop */
+
+static const struct snmp_mib *s_mibs[4];
+
+/* ---------- lwIP SNMPv3 callbacks ---------- */
+
+void snmpv3_get_engine_id(const char **id, u8_t *len) { *id = s_engine_id; *len = s_engine_len; }
+err_t snmpv3_set_engine_id(const char *id, u8_t len) { return ERR_VAL; }   /* read-only via SNMP */
+u32_t snmpv3_get_engine_boots(void) { return 1; }                          /* not persisted (flash policy) */
+void snmpv3_set_engine_boots(u32_t boots) { (void)boots; }
+u32_t snmpv3_get_engine_time(void) { return (u32_t)(esp_timer_get_time() / 1000000); }
+void snmpv3_reset_engine_time(void) { }
+
+static v3_user_t *find_user(const char *name)
+{
+    for (int i = 0; i < s_nusers; i++) {
+        if (!strcmp(s_users[i].name, name)) return &s_users[i];
+    }
+    return NULL;
+}
+
+err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t *auth_key,
+                      snmpv3_priv_algo_t *priv_algo, u8_t *priv_key)
+{
+    const v3_user_t *u = find_user(username);
+    if (!u) return ERR_VAL;
+    if (auth_algo) *auth_algo = u->auth;
+    if (auth_key) memcpy(auth_key, u->auth_key, sizeof(u->auth_key));
+    if (priv_algo) *priv_algo = u->priv;
+    if (priv_key) memcpy(priv_key, u->priv_key, sizeof(u->priv_key));
+    return ERR_OK;
+}
+
+u8_t snmpv3_get_amount_of_users(void) { return (u8_t)s_nusers; }
+
+err_t snmpv3_get_user_storagetype(const char *username, snmpv3_user_storagetype_t *st)
+{
+    if (!find_user(username)) return ERR_VAL;
+    *st = SNMP_V3_USER_STORAGETYPE_READONLY;
+    return ERR_OK;
+}
+
+err_t snmpv3_get_username(char *username, u8_t index)
+{
+    if (index >= s_nusers) return ERR_VAL;
+    strcpy(username, s_users[index].name);
+    return ERR_OK;
+}
+
+/* ---------- lwIP transport hooks (replaces snmp_netconn.c) ---------- */
+
+err_t snmp_sendto(void *handle, struct pbuf *p, const ip_addr_t *dst, u16_t port)
+{
+    struct netbuf buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.p = p;
+    return netconn_sendto((struct netconn *)handle, &buf, dst, port);
+}
+
+u8_t snmp_get_local_ip_for_dst(void *handle, const ip_addr_t *dst, ip_addr_t *result)
+{
+    struct netconn *conn = (struct netconn *)handle;
+    struct netif *dst_if;
+    const ip_addr_t *dst_ip;
+    ip_route_get_local_ip(&conn->pcb.udp->local_ip, dst, dst_if, dst_ip);
+    if (dst_if && dst_ip) {
+        ip_addr_copy(*result, *dst_ip);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- config apply ---------- */
+
+static void copy_str(u8_t *dst, u16_t *len, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n > cap - 1) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    *len = (u16_t)n;
+}
+
+static void build_engine_id(void)
+{
+    const char *hex = cfg_str("agent.v3.engine_id", "");
+    size_t l = strlen(hex);
+    if (l >= 10) {
+        for (size_t i = 0; i < l / 2; i++) {
+            unsigned b;
+            sscanf(hex + 2 * i, "%2x", &b);
+            s_engine_id[i] = (char)b;
+        }
+        s_engine_len = (uint8_t)(l / 2);
+        return;
+    }
+    /* RFC 3411 format 3 (MAC): 80 00 <enterprise> 03 <mac> */
+    snmp_oid_t ent;
+    uint32_t pen = 99999;
+    if (oid_parse(cfg_str("agent.enterprise_oid", "1.3.6.1.4.1.99999"), &ent) && ent.len > 6) pen = ent.v[6];
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    s_engine_id[0] = (char)(0x80 | ((pen >> 24) & 0x7f));
+    s_engine_id[1] = (char)(pen >> 16);
+    s_engine_id[2] = (char)(pen >> 8);
+    s_engine_id[3] = (char)pen;
+    s_engine_id[4] = 3;
+    memcpy(&s_engine_id[5], mac, 6);
+    s_engine_len = 11;
+}
+
+static void localize(snmpv3_auth_algo_t algo, const char *pass, uint8_t *key)
+{
+    memset(key, 0, 20);
+    if (algo == SNMP_V3_AUTH_ALGO_MD5) {
+        snmpv3_password_to_key_md5((const u8_t *)pass, strlen(pass), (const u8_t *)s_engine_id, s_engine_len, key);
+    } else if (algo == SNMP_V3_AUTH_ALGO_SHA) {
+        snmpv3_password_to_key_sha((const u8_t *)pass, strlen(pass), (const u8_t *)s_engine_id, s_engine_len, key);
+    }
+}
+
+static void apply_users(void)
+{
+    const cJSON *users = cfg_get("agent.v3.users");
+    const cJSON *u;
+    s_nusers = 0;
+    int64_t t0 = esp_timer_get_time();
+    cJSON_ArrayForEach(u, users) {
+        if (s_nusers >= MAX_USERS) break;
+        v3_user_t *d = &s_users[s_nusers++];
+        memset(d, 0, sizeof(*d));
+        strlcpy(d->name, cfg_str_of(u, "name", ""), sizeof(d->name));
+        const char *auth = cfg_str_of(u, "auth", "none");
+        const char *priv = cfg_str_of(u, "priv", "none");
+        d->auth = !strcmp(auth, "md5") ? SNMP_V3_AUTH_ALGO_MD5 : !strcmp(auth, "sha") ? SNMP_V3_AUTH_ALGO_SHA : SNMP_V3_AUTH_ALGO_INVAL;
+        d->priv = !strcmp(priv, "des") ? SNMP_V3_PRIV_ALGO_DES : !strcmp(priv, "aes128") ? SNMP_V3_PRIV_ALGO_AES : SNMP_V3_PRIV_ALGO_INVAL;
+        d->rw = !strcmp(cfg_str_of(u, "access", "ro"), "rw");
+        localize(d->auth, cfg_str_of(u, "auth_pass", ""), d->auth_key);
+        if (d->priv != SNMP_V3_PRIV_ALGO_INVAL) localize(d->auth, cfg_str_of(u, "priv_pass", ""), d->priv_key);
+    }
+    ESP_LOGI(TAG, "%d v3 user(s), keys localized in %d ms", s_nusers, (int)((esp_timer_get_time() - t0) / 1000));
+}
+
+static bool version_allowed(const char *v)
+{
+    const cJSON *vers = cfg_get("agent.allow_versions");
+    if (!vers) return true;
+    const cJSON *i;
+    cJSON_ArrayForEach(i, vers) {
+        if (cJSON_IsString(i) && !strcmp(i->valuestring, v)) return true;
+    }
+    return false;
+}
+
+static void apply_config(unsigned changes)
+{
+    if (changes == CFG_CH_VALUES) return;
+    cfg_lock();
+    if (changes & (CFG_CH_AGENT | CFG_CH_DEVICE)) {
+        strlcpy(s_comm_read, cfg_str("agent.communities.read", "public"), sizeof(s_comm_read));
+        strlcpy(s_comm_write, cfg_str("agent.communities.write", ""), sizeof(s_comm_write));
+        snmp_v1_enable(version_allowed("v1"));
+        snmp_v2c_enable(version_allowed("v2c"));
+        snmp_v3_enable(version_allowed("v3"));
+        int port = cfg_int("agent.port", 161);
+        if (port != s_port) { s_port = port; s_rebind = true; }
+
+        copy_str(s_sysdescr, &s_sysdescr_len, sizeof(s_sysdescr), cfg_str("device.descr", "ESP32-C3 SNMP simulator"));
+        copy_str(s_sysname, &s_sysname_len, sizeof(s_sysname), cfg_str("device.name", "snmpsim"));
+        copy_str(s_syscontact, &s_syscontact_len, sizeof(s_syscontact), cfg_str("device.contact", ""));
+        copy_str(s_syslocation, &s_syslocation_len, sizeof(s_syslocation), cfg_str("device.location", ""));
+        snmp_oid_t ent;
+        if (!oid_parse(cfg_str("agent.enterprise_oid", "1.3.6.1.4.1.99999"), &ent)) oid_parse("1.3.6.1.4.1.99999", &ent);
+        memcpy(s_ent_oid_buf, ent.v, ent.len * 4u);
+        s_ent_oid.len = ent.len;
+        memcpy(s_ent_oid.id, ent.v, ent.len * 4u);
+        snmp_set_device_enterprise_oid(&s_ent_oid);
+    }
+    if (changes & (CFG_CH_AGENT | CFG_CH_V3)) {
+        build_engine_id();
+        apply_users();
+    }
+    if (changes & (CFG_CH_MIB | CFG_CH_AGENT)) mib_apply();
+    cfg_unlock();
+}
+
+/* ---------- request loop ---------- */
+
+/* Read the USM user name (plaintext even with privacy) so set_test can enforce ro/rw per v3 user. */
+static void peek_request(struct pbuf *p)
+{
+    static uint8_t buf[1500];
+    s_req_rw = true;
+    u16_t len = pbuf_copy_partial(p, buf, sizeof(buf), 0);
+    ber_r_t r, msg, gd, spr, usm;
+    int64_t ver;
+    const uint8_t *sp, *s;
+    size_t splen, slen;
+    ber_r_init(&r, buf, len);
+    if (!ber_enter(&r, 0x30, &msg) || !ber_get_int(&msg, &ver) || ver != 3) return;
+    s_req_rw = false;   /* v3: deny writes unless the user is rw */
+    int64_t tmp;
+    if (!ber_enter(&msg, 0x30, &gd) || !ber_get_str(&msg, 0x04, &sp, &splen)) return;
+    ber_r_init(&spr, sp, splen);
+    if (!ber_enter(&spr, 0x30, &usm) || !ber_get_str(&usm, 0x04, &s, &slen) ||
+        !ber_get_int(&usm, &tmp) || !ber_get_int(&usm, &tmp) || !ber_get_str(&usm, 0x04, &s, &slen) || slen > 32)
+        return;
+    char name[33];
+    memcpy(name, s, slen);
+    name[slen] = 0;
+    const v3_user_t *u = find_user(name);
+    s_req_rw = u && u->rw;
+}
+
+bool snmp_agent_request_can_write(void) { return s_req_rw; }
+
+static struct netconn *open_conn(int port)
+{
+    struct netconn *c = netconn_new(NETCONN_UDP);
+    if (!c) return NULL;
+    if (netconn_bind(c, IP4_ADDR_ANY, (u16_t)port) != ERR_OK) {
+        netconn_delete(c);
+        return NULL;
+    }
+    netconn_set_recvtimeout(c, 1000);
+    return c;
+}
+
+static void snmp_task(void *arg)
+{
+    struct netconn *conn = NULL;
+    for (;;) {
+        if (!conn || s_rebind) {
+            if (conn) netconn_delete(conn);
+            s_rebind = false;
+            conn = open_conn(s_port);
+            if (!conn) {
+                ESP_LOGE(TAG, "cannot bind UDP %d", s_port);
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                continue;
+            }
+            snmp_traps_handle = conn;
+            ESP_LOGI(TAG, "agent listening on UDP %d", s_port);
+        }
+        struct netbuf *buf = NULL;
+        if (netconn_recv(conn, &buf) == ERR_OK) {
+            cfg_lock();
+            peek_request(buf->p);
+            snmp_receive(conn, buf->p, &buf->addr, buf->port);
+            cfg_unlock();
+            netbuf_delete(buf);
+        }
+    }
+}
+
+void snmp_agent_start(void)
+{
+    s_port = cfg_int("agent.port", 161);
+    snmp_threadsync_init(&snmp_mib2_lwip_locks, snmp_mib2_lwip_synchronizer);
+    snmp_mib2_set_sysdescr(s_sysdescr, &s_sysdescr_len);
+    snmp_mib2_set_sysname_readonly(s_sysname, &s_sysname_len);
+    snmp_mib2_set_syscontact_readonly(s_syscontact, &s_syscontact_len);
+    snmp_mib2_set_syslocation_readonly(s_syslocation, &s_syslocation_len);
+    snmp_set_community(s_comm_read);
+    snmp_set_community_write(s_comm_write);
+    snmp_set_auth_traps_enabled(0);                 /* traps only via MCP send_trap */
+    s_ent_oid.len = 0;
+    apply_config(CFG_CH_ALL);
+    cfg_add_listener(apply_config);
+
+    s_mibs[0] = &mib2;
+    s_mibs[1] = &snmpframeworkmib;
+    s_mibs[2] = &snmpusmmib;
+    s_mibs[3] = mib_enterprise();
+    snmp_set_mibs(s_mibs, 4);
+    xTaskCreate(snmp_task, "snmp", 6144, NULL, 5, NULL);
+}
+
+void snmp_agent_engine_id(uint8_t *buf, uint8_t *len)
+{
+    cfg_lock();
+    memcpy(buf, s_engine_id, s_engine_len);
+    *len = s_engine_len;
+    cfg_unlock();
+}
+
+uint32_t snmp_agent_engine_boots(void) { return snmpv3_get_engine_boots(); }
+uint32_t snmp_agent_engine_time(void) { return snmpv3_get_engine_time(); }
+void snmp_agent_count_trap(void) { snmp_stats.outtraps++; }
+
+cJSON *snmp_agent_stats_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "in_pkts", snmp_stats.inpkts);
+    cJSON_AddNumberToObject(o, "out_pkts", snmp_stats.outpkts);
+    cJSON_AddNumberToObject(o, "in_get", snmp_stats.ingetrequests);
+    cJSON_AddNumberToObject(o, "in_getnext", snmp_stats.ingetnexts);
+    cJSON_AddNumberToObject(o, "in_set", snmp_stats.insetrequests);
+    cJSON_AddNumberToObject(o, "bad_versions", snmp_stats.inbadversions);
+    cJSON_AddNumberToObject(o, "bad_community", snmp_stats.inbadcommunitynames);
+    cJSON_AddNumberToObject(o, "asn_parse_errs", snmp_stats.inasnparseerrs);
+    cJSON_AddNumberToObject(o, "out_traps", snmp_stats.outtraps);
+    cJSON_AddNumberToObject(o, "usm_unknown_users", snmp_stats.unknownusernames);
+    cJSON_AddNumberToObject(o, "usm_wrong_digests", snmp_stats.wrongdigests);
+    cJSON_AddNumberToObject(o, "usm_not_in_time", snmp_stats.notintimewindows);
+    cJSON_AddNumberToObject(o, "usm_decrypt_errs", snmp_stats.decryptionerrors);
+    return o;
+}
+
+static void netif_init_cb(void *arg)
+{
+    struct netif *n;
+    NETIF_FOREACH(n) {
+        if (n->name[0] == 'l' && n->name[1] == 'o') {
+            n->link_type = snmp_ifType_softwareLoopback;
+        } else {
+            n->link_type = snmp_ifType_ethernet_csmacd;
+            n->link_speed = 54000000;
+        }
+    }
+}
+
+void snmp_agent_netif_init(void)
+{
+    tcpip_callback(netif_init_cb, NULL);
+}
