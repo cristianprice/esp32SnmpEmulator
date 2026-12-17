@@ -1,8 +1,8 @@
 # esp32SnmpEmulator
 
-Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
+Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (1.14" LCD) that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
 
-> **Status:** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender, MCP server and OLED UI all work.
+> **Status:** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender, MCP server and display UI all work on both boards.
 
 ## Features
 
@@ -16,19 +16,26 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 - **Traps / informs** (v1, v2c, v3) are sent **only** when the LLM calls the `send_trap` MCP tool. The receivers are given in each call, and nothing is sent automatically.
 - **MCP server** (JSON-RPC over HTTP, `POST /mcp`, no authentication). It provides tools to inspect and edit config, scalars, tables, rows, values, MIB-II overrides, communities and v3 users, plus walk, send traps, WiFi and reboot (see [MCP tools](#mcp-tools)).
 - **Networking:** connects to the saved WiFi network. If no network is saved or the connection fails, it falls back to an open hotspot `snmpsim-XXXX` at `192.168.4.1`.
-- **OLED** shows the mode (WIFI / HOTSPOT), SSID and IP, plus short messages for network and agent events.
-- **Logging** goes to USB serial and OLED only. Logs are never written to flash.
+- **Display** (OLED or LCD) shows the mode (WIFI / HOTSPOT), SSID and IP, plus short messages for network and agent events.
+- **Logging** goes to USB serial and the display only. Logs are never written to flash.
 
 ## Hardware
 
-| Item | Value |
-|---|---|
-| SoC | ESP32-C3, 4 MB flash |
-| OLED | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6. The panel is a window at (30, 12) of the controller's 128×64 RAM |
-| LED / Button | GPIO8 / BOOT (GPIO9) |
-| USB | native USB-Serial-JTAG (`/dev/ttyACM0`) |
+Two boards are supported from the same sources. Pins and defaults are in `include/board.h`. The board is chosen from the build target, or explicitly with `-DBOARD_ESP32C3_OLED` / `-DBOARD_ESP32S3_GEEK`.
 
-### OLED, button and LED
+| Item | ESP32-C3 OLED (`esp32c3`) | Waveshare ESP32-S3-GEEK (`esp32s3geek`) |
+|---|---|---|
+| SoC | ESP32-C3, 4 MB flash | ESP32-S3, 16 MB flash, 2 MB PSRAM |
+| Display | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6. The panel is a window at (30, 12) of the controller's 128×64 RAM | ST7789 1.14" IPS 240×135, SPI: MOSI 11, SCLK 12, CS 10, DC 8, RST 9, backlight 7 |
+| Button | BOOT (GPIO9) | BOOT (GPIO0) |
+| LED | GPIO8 (active low) | none |
+| Default hostname | `snmpsim` | `snmpsim-s3` |
+| Partitions | `partitions.csv` (2 MB app, ~2 MB LittleFS) | `partitions_16mb.csv` (4 MB app, 4 MB LittleFS) |
+| USB | native USB-Serial-JTAG (`/dev/ttyACM0`) | native USB-Serial-JTAG (`/dev/ttyACM0`) |
+
+On the GEEK, the UI uses the same 1-bit layout as the OLED. An 80×45 framebuffer is scaled 3× to fill the LCD, drawn white on dark blue.
+
+### Display, button and LED
 
 - **Network page** (home screen): mode (`WIFI` + RSSI / `HOTSPOT` + client count / `CONNECTING`), SSID, IP and hostname.
 - **Short press of BOOT** cycles through these pages:
@@ -40,8 +47,9 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 - **Mode icon:** the other pages show it top right: `W` = WiFi, `A` = hotspot, `A~` = hotspot while the saved network is retried.
 - **Toasts:** events appear for 3 s (connected, hotspot on, config saved, trap sent/failed, MCP changes...). A press dismisses a toast.
 - **Long press (5 s)** loads the factory defaults **into RAM**. A countdown is shown, and releasing early cancels. Flash is not changed until `save_config`.
-- **LED** blinks on every trap or inform sent.
-- **Display on/off:** set `display.enabled` with `update_config`. The pins, size and RAM offsets (`x_offset`, `y_offset`) in `display` are read at boot. Other small SSD1306 panels only need those values changed.
+- **LED** blinks on every trap or inform sent (C3 only; the GEEK has no user LED).
+- **Display on/off:** set `display.enabled` with `update_config`.
+- **Display geometry:** the optional keys `sda`, `scl`, `width`, `height`, `x_offset` and `y_offset` in `display` are read at boot. When absent, the board defaults from `board.h` apply. On the C3, other small SSD1306 panels only need these values changed. On the GEEK, `width`/`height` are logical pixels (at most 80×45).
 - **Fonts:** pages use a bold 6x10 font (X11 Schumacher Clean Bold). Text that doesn't fit falls back to a 5x7 font.
 
 ## Build & flash
@@ -49,11 +57,15 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 Requires [PlatformIO](https://platformio.org/) (uses the pioarduino ESP-IDF 5.5 platform).
 
 ```sh
-pio run                      # build
+pio run                      # build (default env: esp32c3)
 pio run -t upload            # flash firmware
 pio run -t uploadfs          # flash LittleFS image with data/config.json (optional)
 pio device monitor           # serial log
 ```
+
+For the Waveshare ESP32-S3-GEEK, add `-e esp32s3geek` to each command, for example `pio run -e esp32s3geek -t upload`. Its sdkconfig overrides (16 MB flash, PSRAM, 16 MB partition table) are in `sdkconfig.defaults.esp32s3`, which ESP-IDF loads automatically for the S3 target.
+
+On a new board, run `uploadfs` once: without a formatted LittleFS partition the device runs on the built-in defaults and `save_config` cannot persist anything.
 
 The default config (`data/config.json`) is also compiled into the firmware. The device uses it when `/littlefs/config.json` is missing or invalid.
 
@@ -71,7 +83,7 @@ Main sections:
 | `device` | sysName / sysLocation / sysContact |
 | `agent` | UDP port, enterprise OID, allowed versions, communities, v3 engine ID and users |
 | `mib` | exported `scalars` and `tables` (columns, index, rows, values): enterprise objects plus MIB-II overrides |
-| `display`, `logging`, `mcp` | OLED settings, log levels, MCP port |
+| `display`, `logging`, `mcp` | Display settings, log levels, MCP port |
 
 Communities and v3 users:
 
@@ -175,11 +187,16 @@ src/
   mcp_server.*     HTTP + JSON-RPC 2.0 MCP endpoint
   mcp_tools.*      MCP tool registry and implementations
   net.*            WiFi station / hotspot fallback, mDNS
-  events.*         event bus -> serial log + OLED
-  ui.*             OLED pages + toasts, BOOT button, LED
-  ssd1306.*        SSD1306 I2C driver, framebuffer, 5x7 + bold 6x10 fonts (font_big.h)
+  events.*         event bus -> serial log + display
+  ui.*             display pages + toasts, BOOT button, LED
+  display.*        1-bit framebuffer, 5x7 + bold 6x10 fonts (font_big.h), panel backend interface
+  ssd1306.c        SSD1306 I2C panel backend (ESP32-C3 OLED)
+  st7789.c         ST7789 SPI panel backend, 3x scaled (ESP32-S3-GEEK)
+include/board.h    per-board pins and defaults
 data/config.json   default configuration
-partitions.csv     nvs, app, littlefs
+partitions.csv     nvs, app, littlefs (4 MB, C3)
+partitions_16mb.csv  nvs, app, littlefs (16 MB, S3-GEEK)
+sdkconfig.defaults(.esp32s3)  common / S3-specific sdkconfig
 ```
 
 ## License
