@@ -2,7 +2,7 @@
 
 Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
 
-> **Status: work in progress.** The project setup, config store, MIB model and lwIP SNMP glue are written. WiFi/hotspot, OLED UI, trap sender and MCP server are still in progress.
+> **Status: work in progress.** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender and MCP server work. The OLED UI is still in progress.
 
 ## Features
 
@@ -12,9 +12,9 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
   - Custom enterprise **scalars and tables** defined in JSON.
   - **MIB-II overrides:** any MIB-II scalar or table can be replaced with simulated content (for example a fake ifTable). The LLM sets these via MCP. Over SNMP they are read-only. Objects without an override keep showing live data.
   - SNMP SET supported on `rw` objects. Changes stay in RAM only.
-  - Per-user read-only/read-write access for v3 users.
+  - Any number of v1/v2c **communities** (up to 16), each `ro` or `rw`, and up to 8 **v3 users** with per-user `ro`/`rw` access. Both can be created and deleted through MCP.
 - **Traps / informs** (v1, v2c, v3) are sent **only** when the LLM calls the `send_trap` MCP tool. The receivers are given in each call, and nothing is sent automatically.
-- **MCP server** (JSON-RPC over HTTP, `POST /mcp`, no authentication). It provides tools to inspect and edit config, scalars, tables, rows, values and v3 users, plus walk, send traps, WiFi and reboot.
+- **MCP server** (JSON-RPC over HTTP, `POST /mcp`, no authentication). It provides tools to inspect and edit config, scalars, tables, rows, values, MIB-II overrides, communities and v3 users, plus walk, send traps, WiFi and reboot (see [MCP tools](#mcp-tools)).
 - **Networking:** connects to the saved WiFi network. If no network is saved or the connection fails, it falls back to an open hotspot `snmpsim-XXXX` at `192.168.4.1`.
 - **OLED** shows the mode (WIFI / HOTSPOT), SSID and IP, plus short messages for network and agent events.
 - **Logging** goes to USB serial and OLED only. Logs are never written to flash.
@@ -57,6 +57,16 @@ Main sections:
 | `mib` | exported `scalars` and `tables` (columns, index, rows, values): enterprise objects plus MIB-II overrides |
 | `display`, `logging`, `mcp` | OLED settings, log levels, MCP port |
 
+Communities and v3 users:
+
+```json
+"communities": [ { "name": "public", "access": "ro" }, { "name": "private", "access": "rw" } ],
+"v3": { "engine_id": "", "users": [
+  { "name": "simuser", "auth": "sha", "auth_pass": "authpass123", "priv": "aes128", "priv_pass": "privpass123", "access": "rw" } ] }
+```
+
+A request with an unknown community gets no reply. A SET with an `ro` community or `ro` v3 user gets `noAccess`/`notWritable`. The legacy form `"communities": {"read": "...", "write": "..."}` is still accepted. v3 auth is `none|md5|sha`, privacy `none|des|aes128`, and passwords need at least 8 characters. An empty `engine_id` is derived from the enterprise number and MAC (`80 01 86 9f 03 <MAC>` for PEN 99999).
+
 Example scalar and table (see `data/config.json`):
 
 ```json
@@ -95,7 +105,45 @@ snmpwalk -v3 -l authPriv -u simuser -a SHA -A authpass123 -x AES -X privpass123 
 snmpset  -v2c -c private snmpsim.local 1.3.6.1.4.1.99999.1.2.0 s "degraded"
 ```
 
-To connect an MCP client, point it at `http://<device-ip>/mcp` (Streamable HTTP transport).
+To connect an MCP client, point it at `http://<device-ip>/mcp` (Streamable HTTP transport, JSON responses, no authentication). `GET /` returns the device status as JSON.
+
+## MCP tools
+
+All edits apply immediately to the RAM config; call `save_config` to persist them.
+
+| Group | Tools |
+|---|---|
+| Status / config | `get_status`, `get_config` (v3 passwords masked), `update_config` (JSON merge patch), `save_config`, `reload_config`, `factory_reset` |
+| Scalars | `list_scalars`, `add_scalar`, `update_scalar`, `remove_scalar` |
+| Tables / rows | `list_tables`, `get_table`, `add_table`, `update_table`, `remove_table`, `add_row`, `update_row`, `remove_row` |
+| Values | `get_value`, `set_value` (on a live MIB-II object it creates an override automatically), `walk` |
+| MIB-II | `list_mib2`, `override_mib2` (copy live data into the config), `restore_mib2` |
+| Communities | `list_communities`, `add_community`, `update_community`, `remove_community` |
+| v3 users | `list_v3_users`, `add_v3_user`, `update_v3_user`, `remove_v3_user`, `get_v3_engine` |
+| Traps | `send_trap` |
+| System | `set_log_level`, `get_wifi`, `set_wifi`, `reboot` |
+
+Example:
+
+```sh
+curl -s http://snmpsim.local/mcp -H 'Content-Type: application/json' -d \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_community","arguments":{"name":"lab","access":"rw"}}}'
+```
+
+### Traps
+
+`send_trap` takes a trap OID (or `coldStart|warmStart|linkDown|linkUp|authenticationFailure`), optional varbinds (object refs such as `"status"` or `"ifTable.ifDescr[2]"`, or `{oid, type, value}` literals), and a list of receivers:
+
+```json
+{ "oid": "linkDown", "varbinds": ["ifTable.ifIndex[2]"],
+  "receivers": [ { "host": "192.168.1.10", "port": 162, "version": "v2c", "community": "public" },
+                 { "host": "nms.local", "version": "v3", "inform": true, "user": "simuser" } ] }
+```
+
+- Versions: `v1`, `v2c` (trap or `inform`), and `v3` (trap or inform). A v3 receiver uses a configured user (`user`) or inline `auth`/`auth_pass`/`priv`/`priv_pass`.
+- v3 traps use the agent's engine ID, so the receiver needs `createUser -e 0x<engine id> ...`. v3 informs discover the receiver's engine ID.
+- Each receiver gets a result: `sent`, `acked`, `timeout` or `error`.
+- Limits: up to 50 receivers and 30 extra varbinds per call. Sending is paced to 10 messages/s.
 
 ## Project layout
 
@@ -106,6 +154,11 @@ src/
   mib.*, mib_value.*  enterprise MIB model (lwIP leaf node) and JSON <-> SNMP value conversion
   snmp_agent.*     lwIP SNMP glue: UDP loop, communities, v3 users, engine ID
   ber.*, snmp_types.h  BER encoder/decoder used by the trap sender
+  usm.*            SNMPv3 USM crypto for outgoing messages (key localization, HMAC, DES/AES)
+  trap_sender.*    v1/v2c/v3 traps and informs (engine discovery, retries)
+  mcp_server.*     HTTP + JSON-RPC 2.0 MCP endpoint
+  mcp_tools.*      MCP tool registry and implementations
+  net.*            WiFi station / hotspot fallback, mDNS
   events.*         event bus -> serial log + OLED
 data/config.json   default configuration
 partitions.csv     nvs, app, littlefs
