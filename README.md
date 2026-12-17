@@ -24,7 +24,7 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 | Item | Value |
 |---|---|
 | SoC | ESP32-C3, 4 MB flash |
-| OLED | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6 |
+| OLED | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6. The panel is a window at (30, 12) of the controller's 128×64 RAM |
 | LED / Button | GPIO8 / BOOT (GPIO9) |
 | USB | native USB-Serial-JTAG (`/dev/ttyACM0`) |
 
@@ -41,7 +41,8 @@ Firmware for an **ESP32-C3 0.42" OLED board** that acts as a configurable **SNMP
 - **Toasts:** events appear for 3 s (connected, hotspot on, config saved, trap sent/failed, MCP changes...). A press dismisses a toast.
 - **Long press (5 s)** loads the factory defaults **into RAM**. A countdown is shown, and releasing early cancels. Flash is not changed until `save_config`.
 - **LED** blinks on every trap or inform sent.
-- **Display on/off:** set `display.enabled` with `update_config`. The pins and size in `display` are read at boot.
+- **Display on/off:** set `display.enabled` with `update_config`. The pins, size and RAM offsets (`x_offset`, `y_offset`) in `display` are read at boot. Other small SSD1306 panels only need those values changed.
+- **Fonts:** pages use a bold 6x10 font (X11 Schumacher Clean Bold). Text that doesn't fit falls back to a 5x7 font.
 
 ## Build & flash
 
@@ -176,7 +177,7 @@ src/
   net.*            WiFi station / hotspot fallback, mDNS
   events.*         event bus -> serial log + OLED
   ui.*             OLED pages + toasts, BOOT button, LED
-  ssd1306.*        SSD1306 I2C driver, framebuffer, 5x7 font
+  ssd1306.*        SSD1306 I2C driver, framebuffer, 5x7 + bold 6x10 fonts (font_big.h)
 data/config.json   default configuration
 partitions.csv     nvs, app, littlefs
 ```

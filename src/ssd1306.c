@@ -2,17 +2,19 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "ssd1306.h"
+#include "font_big.h"
 
 static const char *TAG = "ui";
 
 #define ADDR      0x3C
 #define RAM_COLS  128
+#define RAM_ROWS  64
 #define MAX_W     128
 #define MAX_H     64
 
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
-static int s_w, s_h, s_xoff;
+static int s_w, s_h, s_xoff, s_yoff;
 static uint8_t s_fb[MAX_W * MAX_H / 8];
 
 /* Classic 5x7 font, 0x20..0x7E, column-major, LSB = top row. */
@@ -50,12 +52,28 @@ static esp_err_t cmds(const uint8_t *c, size_t n)
     return i2c_master_transmit(s_dev, buf, n + 1, 100);
 }
 
-esp_err_t ssd1306_init(int sda, int scl, int width, int height)
+static esp_err_t clear_ram(void)
 {
-    if (width > MAX_W || height > MAX_H || height % 8) return ESP_ERR_INVALID_ARG;
+    static uint8_t buf[1 + RAM_COLS];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x40;
+    for (int p = 0; p < RAM_ROWS / 8; p++) {
+        const uint8_t pos[] = { (uint8_t)(0xB0 | p), 0x00, 0x10 };
+        esp_err_t err = cmds(pos, sizeof(pos));
+        if (err == ESP_OK) err = i2c_master_transmit(s_dev, buf, sizeof(buf), 100);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t ssd1306_init(int sda, int scl, int width, int height, int x_off, int y_off)
+{
+    if (width < 1 || height < 1 || x_off < 0 || y_off < 0 || x_off + width > RAM_COLS || y_off + height > RAM_ROWS)
+        return ESP_ERR_INVALID_ARG;
     s_w = width;
     s_h = height;
-    s_xoff = (RAM_COLS - width) / 2;
+    s_xoff = x_off;
+    s_yoff = y_off;
     i2c_master_bus_config_t bc = {
         .i2c_port = -1, .sda_io_num = sda, .scl_io_num = scl, .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7, .flags.enable_internal_pullup = true,
@@ -73,17 +91,23 @@ esp_err_t ssd1306_init(int sda, int scl, int width, int height)
     err = i2c_master_bus_add_device(s_bus, &dc, &s_dev);
     if (err != ESP_OK) return err;
     const uint8_t init[] = {
-        0xAE, 0xD5, 0x80, 0xA8, (uint8_t)(height - 1), 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x00,
-        0xA1, 0xC8, 0xDA, (uint8_t)(height > 32 ? 0x12 : 0x02), 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40,
+        /* full 64-row scan: small panels are wired to a window of the 128x64 RAM (x_off, y_off) */
+        0xAE, 0xD5, 0x80, 0xA8, RAM_ROWS - 1, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x02,
+        0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40,
         0xAD, 0x30,   /* internal IREF (needed by the 72x40 SSD1306 variants, ignored elsewhere) */
-        0xA4, 0xA6,
+        0x2E, 0xA4, 0xA6,
     };
     err = cmds(init, sizeof(init));
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "init cmds failed: %s", esp_err_to_name(err));
+        return err;
+    }
     ssd1306_clear();
-    err = ssd1306_flush();
+    err = clear_ram();
+    if (err == ESP_OK) err = ssd1306_flush();
+    if (err != ESP_OK) ESP_LOGE(TAG, "first flush failed: %s", esp_err_to_name(err));
     if (err == ESP_OK) err = ssd1306_power(true);
-    ESP_LOGI(TAG, "SSD1306 %dx%d ready", width, height);
+    ESP_LOGI(TAG, "SSD1306 %dx%d at RAM offset %d,%d ready", width, height, x_off, y_off);
     return err;
 }
 
@@ -105,55 +129,86 @@ void ssd1306_fill_rect(int x, int y, int w, int h, bool on)
         for (int i = x; i < x + w; i++) ssd1306_pixel(i, j, on);
 }
 
-/* Glyph columns with blank columns trimmed (space keeps 3 columns). */
-static const uint8_t *glyph(char c, int *first, int *w)
+int ssd1306_font_height(ssd1306_font_t f) { return f == FONT_BIG ? FONT_BIG_HEIGHT : 8; }
+
+/* Returns the glyph's column count (blank columns trimmed); col(i) gives column bits, bit 0 = top. */
+static int glyph_w(char c, ssd1306_font_t f, const uint8_t **g8, const uint16_t **g16)
 {
     unsigned char u = (unsigned char)c;
     if (u < 0x20 || u > 0x7E) u = '?';
+    if (f == FONT_BIG) {
+        *g16 = &s_fontb[s_fontb_off[u - 0x20]];
+        return u == ' ' ? 0 : s_fontb_w[u - 0x20];
+    }
     const uint8_t *g = s_font[u - 0x20];
-    if (u == ' ') { *first = 0; *w = 3; return g; }
+    if (u == ' ') { *g8 = g; return 0; }
     int a = 0, b = 4;
     while (a < 4 && !g[a]) a++;
     while (b > a && !g[b]) b--;
-    *first = a;
-    *w = b - a + 1;
-    return g;
+    *g8 = g + a;
+    return b - a + 1;
 }
 
-int ssd1306_text_width(const char *s)
+static int space_w(ssd1306_font_t f) { return f == FONT_BIG ? 4 : 3; }
+
+int ssd1306_text_width(const char *s, ssd1306_font_t f)
 {
-    int w = 0, f, gw;
+    const uint8_t *g8;
+    const uint16_t *g16;
+    int w = 0;
     for (; *s; s++) {
-        glyph(*s, &f, &gw);
-        w += gw + 1;
+        int gw = glyph_w(*s, f, &g8, &g16);
+        w += (gw ? gw : space_w(f)) + 1;
     }
     return w ? w - 1 : 0;
 }
 
-int ssd1306_text(int x, int y, const char *s, bool on)
+int ssd1306_text(int x, int y, const char *s, bool on, ssd1306_font_t f)
 {
-    int f, gw;
+    const uint8_t *g8 = NULL;
+    const uint16_t *g16 = NULL;
+    int h = f == FONT_BIG ? FONT_BIG_HEIGHT : 8;
     for (; *s && x < s_w; s++) {
-        const uint8_t *g = glyph(*s, &f, &gw);
-        for (int i = 0; i < gw; i++)
-            for (int r = 0; r < 8; r++)
-                if (g[f + i] & (1 << r)) ssd1306_pixel(x + i, y + r, on);
+        int gw = glyph_w(*s, f, &g8, &g16);
+        if (!gw) {
+            x += space_w(f) + 1;
+            continue;
+        }
+        for (int i = 0; i < gw; i++) {
+            uint16_t col = f == FONT_BIG ? g16[i] : g8[i];
+            for (int r = 0; r < h; r++)
+                if (col & (1 << r)) ssd1306_pixel(x + i, y + r, on);
+        }
         x += gw + 1;
     }
     return x;
 }
 
+static bool fb_get(int x, int y) { return s_fb[(y / 8) * s_w + x] & (1 << (y & 7)); }
+
+/* Page addressing (one write per 8-row RAM page) works on SSD1306 clones and SH1106-style controllers;
+ * the framebuffer is shifted by y_off rows, which need not be page aligned. */
 esp_err_t ssd1306_flush(void)
 {
     if (!s_dev) return ESP_ERR_INVALID_STATE;
-    const uint8_t win[] = { 0x21, (uint8_t)s_xoff, (uint8_t)(s_xoff + s_w - 1), 0x22, 0, (uint8_t)(s_h / 8 - 1) };
-    esp_err_t err = cmds(win, sizeof(win));
-    if (err != ESP_OK) return err;
-    static uint8_t buf[1 + sizeof(s_fb)];
-    size_t n = s_w * s_h / 8;
-    buf[0] = 0x40;
-    memcpy(buf + 1, s_fb, n);
-    return i2c_master_transmit(s_dev, buf, n + 1, 200);
+    static uint8_t buf[1 + MAX_W];
+    for (int p = s_yoff / 8; p <= (s_yoff + s_h - 1) / 8; p++) {
+        const uint8_t pos[] = { (uint8_t)(0xB0 | p), (uint8_t)(0x00 | (s_xoff & 0x0F)), (uint8_t)(0x10 | (s_xoff >> 4)) };
+        esp_err_t err = cmds(pos, sizeof(pos));
+        if (err != ESP_OK) return err;
+        buf[0] = 0x40;
+        for (int x = 0; x < s_w; x++) {
+            uint8_t v = 0;
+            for (int b = 0; b < 8; b++) {
+                int y = p * 8 + b - s_yoff;
+                if (y >= 0 && y < s_h && fb_get(x, y)) v |= 1 << b;
+            }
+            buf[1 + x] = v;
+        }
+        err = i2c_master_transmit(s_dev, buf, s_w + 1, 100);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
 }
 
 esp_err_t ssd1306_power(bool on)

@@ -120,7 +120,9 @@
     "sda": 5,
     "scl": 6,
     "width": 72,
-    "height": 40
+    "height": 40,
+    "x_offset": 30,
+    "y_offset": 12
   },
   "logging": {
     "level": "info",

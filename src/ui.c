@@ -27,12 +27,16 @@ static const char *TAG = "ui";
 #define RESET_HOLD_MS   5000
 #define LED_BLINK_MS    120
 #define TOAST_DEPTH     8
-#define LINE_H          8
+/* Header bar (rows 0-12) + 2 body rows of 13 px on the 40 px panel. */
+#define ROW_H           13
+#define TOP             2
+#define BAR_H           (TOP + 11)
 
 typedef struct {
     ev_type_t type;
     char title[16];
-    char body[3][24];
+    char line[2][24];       /* fixed body lines, or empty to wrap text */
+    char text[64];
 } toast_t;
 
 enum { PAGE_NET, PAGE_SNMP, PAGE_TRAP, PAGE_SYS, PAGE_COUNT };
@@ -74,14 +78,16 @@ static bool important(ev_type_t t)
            t == EV_CFG_ERROR || t == EV_TRAP_FAIL || t == EV_NET_WIFI_SAVED;
 }
 
-/* Word-wrap text into the three body lines by pixel width. */
-static void wrap(toast_t *to, const char *text)
+/* Word-wrap text into up to max lines of the given font. Returns true when everything fit. */
+static bool wrap(const char *text, ssd1306_font_t f, char out[][24], int max)
 {
     int line = 0;
     char cur[24] = "";
     const char *p = text;
-    while (*p && line < 3) {
+    for (int i = 0; i < max; i++) out[i][0] = 0;
+    while (*p && line < max) {
         while (*p == ' ') p++;
+        if (!*p) break;
         const char *e = p;
         while (*e && *e != ' ') e++;
         char word[24];
@@ -90,18 +96,23 @@ static void wrap(toast_t *to, const char *text)
         word[wl] = 0;
         char cand[48];
         snprintf(cand, sizeof(cand), "%s%s%s", cur, cur[0] ? " " : "", word);
-        if (ssd1306_text_width(cand) <= ssd1306_width() && strlen(cand) < sizeof(cur)) {
+        if (ssd1306_text_width(cand, f) <= ssd1306_width() && strlen(cand) < sizeof(cur)) {
             strcpy(cur, cand);
             p = e;
         } else if (!cur[0]) {
-            strlcpy(to->body[line++], word, sizeof(to->body[0]));
+            strlcpy(out[line++], word, 24);
             p = e;
         } else {
-            strlcpy(to->body[line++], cur, sizeof(to->body[0]));
+            strlcpy(out[line++], cur, 24);
             cur[0] = 0;
         }
     }
-    if (line < 3 && cur[0]) strlcpy(to->body[line], cur, sizeof(to->body[0]));
+    if (cur[0]) {
+        if (line < max) strlcpy(out[line], cur, 24);
+        else return false;
+    }
+    while (*p == ' ') p++;
+    return !*p;
 }
 
 static void event_sink(ev_type_t type, const char *text)
@@ -113,16 +124,16 @@ static void event_sink(ev_type_t type, const char *text)
     net_get_status(&st);
     switch (type) {
     case EV_NET_STA_CONNECTING:
-        strlcpy(to.body[0], st.ssid, sizeof(to.body[0]));
-        snprintf(to.body[1], sizeof(to.body[1]), "try %d/%d", st.attempt, st.max_attempts);
+        strlcpy(to.line[0], st.ssid, sizeof(to.line[0]));
+        snprintf(to.line[1], sizeof(to.line[1]), "try %d/%d", st.attempt, st.max_attempts);
         break;
     case EV_NET_STA_GOT_IP:
-        strlcpy(to.body[0], st.ssid, sizeof(to.body[0]));
-        strlcpy(to.body[1], st.ip, sizeof(to.body[1]));
+        strlcpy(to.line[0], st.ssid, sizeof(to.line[0]));
+        strlcpy(to.line[1], st.ip, sizeof(to.line[1]));
         break;
     case EV_NET_AP_START:
-        strlcpy(to.body[0], st.ap_ssid, sizeof(to.body[0]));
-        strlcpy(to.body[1], "192.168.4.1", sizeof(to.body[1]));
+        strlcpy(to.line[0], st.ap_ssid, sizeof(to.line[0]));
+        strlcpy(to.line[1], "192.168.4.1", sizeof(to.line[1]));
         break;
     case EV_TRAP_SENT:
         s_led_until = now_ms() + LED_BLINK_MS;
@@ -132,10 +143,10 @@ static void event_sink(ev_type_t type, const char *text)
         strlcpy(s_last_trap, text, sizeof(s_last_trap));
         s_last_trap_at = now_ms();
         portEXIT_CRITICAL(&s_mux);
-        wrap(&to, text);
+        strlcpy(to.text, text, sizeof(to.text));
         break;
     default:
-        wrap(&to, text);
+        strlcpy(to.text, text, sizeof(to.text));
         break;
     }
     if (xQueueSend(s_toasts, &to, 0) != pdTRUE && important(type)) {
@@ -152,18 +163,42 @@ static void cfg_listener(unsigned changes)
 
 /* ---- drawing ---------------------------------------------------------- */
 
+/* Inverted header row; falls back to the small font when the big one does not fit. */
 static void header(const char *left, const char *right)
 {
-    ssd1306_fill_rect(0, 0, ssd1306_width(), LINE_H, true);
-    ssd1306_text(1, 0, left, false);
-    if (right && *right) ssd1306_text(ssd1306_width() - ssd1306_text_width(right) - 1, 0, right, false);
+    int w = ssd1306_width();
+    ssd1306_fill_rect(0, 0, w, BAR_H, true);
+    ssd1306_font_t f = FONT_BIG;
+    int rw = right && *right ? ssd1306_text_width(right, f) : 0;
+    if (ssd1306_text_width(left, f) + rw + 4 > w) {
+        f = FONT_SMALL;
+        rw = right && *right ? ssd1306_text_width(right, f) : 0;
+    }
+    int y = f == FONT_BIG ? TOP : TOP + 1;
+    ssd1306_text(1, y, left, false, f);
+    if (rw) ssd1306_text(w - rw - 1, y, right, false, f);
 }
 
-static void line(int n, const char *s) { ssd1306_text(0, n * LINE_H + 1, s, true); }
-
-static void line_right(int n, const char *s)
+/* Body row 1 or 2 in the big font, or the small font (vertically centred) when too wide. */
+static void row(int n, const char *s)
 {
-    ssd1306_text(ssd1306_width() - ssd1306_text_width(s), n * LINE_H + 1, s, true);
+    if (!s || !*s) return;
+    int y = TOP + n * ROW_H;
+    if (ssd1306_text_width(s, FONT_BIG) <= ssd1306_width()) ssd1306_text(0, y, s, true, FONT_BIG);
+    else ssd1306_text(0, y + 1, s, true, FONT_SMALL);
+}
+
+/* Free text under the header: two big rows if it fits, else three small rows. */
+static void body_text(const char *text)
+{
+    char l[3][24];
+    if (wrap(text, FONT_BIG, l, 2)) {
+        row(1, l[0]);
+        row(2, l[1]);
+        return;
+    }
+    wrap(text, FONT_SMALL, l, 3);
+    for (int i = 0; i < 3; i++) ssd1306_text(0, BAR_H + 1 + i * 8, l[i], true, FONT_SMALL);
 }
 
 static const char *mode_icon(const net_status_t *st)
@@ -181,32 +216,30 @@ static void draw_net(const net_status_t *st, int64_t t)
     char b[32];
     switch (st->mode) {
     case NET_MODE_STA:
-        snprintf(b, sizeof(b), "%ddBm", st->rssi);
+        snprintf(b, sizeof(b), "%d", st->rssi);
         header("WIFI", b);
-        line(1, st->ssid);
-        line(2, "IP");
-        line(3, st->ip);
-        line(4, st->hostname);
+        /* alternate SSID and hostname every 3 s */
+        row(1, (t / 3000) & 1 ? st->hostname : st->ssid);
+        row(2, st->ip);
         break;
     case NET_MODE_AP:
-        snprintf(b, sizeof(b), "%dcl%s", st->ap_clients, st->sta_retrying ? " ~" : "");
+        snprintf(b, sizeof(b), "%d%s", st->ap_clients, st->sta_retrying ? "~" : "");
         header("HOTSPOT", b);
-        line(1, st->ap_ssid);
-        line(2, "OPEN");
-        line(3, st->ip[0] ? st->ip : "192.168.4.1");
+        row(1, st->ap_ssid);
+        row(2, st->ip[0] ? st->ip : "192.168.4.1");
         break;
     case NET_MODE_CONNECTING: {
         static const char spin[] = "|/-\\";
         snprintf(b, sizeof(b), "%c", spin[(t / REDRAW_MS) & 3]);
-        header("CONNECTING", b);
-        line(1, st->ssid);
+        header("JOIN", b);
+        row(1, st->ssid);
         snprintf(b, sizeof(b), "try %d/%d", st->attempt, st->max_attempts);
-        line(2, b);
+        row(2, b);
         break;
     }
     default:
-        header("NO NETWORK", NULL);
-        line(1, "use MCP/USB");
+        header("NO NET", NULL);
+        row(1, "use MCP");
         break;
     }
 }
@@ -224,13 +257,11 @@ static void draw_snmp(const net_status_t *st)
     cJSON *s = snmp_agent_stats_json();
     cJSON *tr = trap_stats_json();
     snprintf(b, sizeof(b), "rx %.0f", jnum(s, "in_pkts"));
-    line(1, b);
-    snprintf(b, sizeof(b), "tx %.0f", jnum(s, "out_pkts"));
-    line(2, b);
-    snprintf(b, sizeof(b), "trap %.0f/%.0f", jnum(tr, "sent"), jnum(tr, "failed"));
-    line(3, b);
-    snprintf(b, sizeof(b), "badc %.0f", jnum(s, "bad_community") + jnum(s, "usm_unknown_users") + jnum(s, "usm_wrong_digests"));
-    line(4, b);
+    row(1, b);
+    double fail = jnum(tr, "failed");
+    if (fail) snprintf(b, sizeof(b), "trap %.0f/%.0f", jnum(tr, "sent"), fail);
+    else snprintf(b, sizeof(b), "trap %.0f", jnum(tr, "sent"));
+    row(2, b);
     cJSON_Delete(s);
     cJSON_Delete(tr);
 }
@@ -238,60 +269,67 @@ static void draw_snmp(const net_status_t *st)
 static void fmt_age(char *b, size_t n, int64_t ms)
 {
     int64_t s = ms / 1000;
-    if (s < 60) snprintf(b, n, "%llds ago", s);
-    else if (s < 3600) snprintf(b, n, "%lldm ago", s / 60);
-    else snprintf(b, n, "%lldh ago", s / 3600);
+    if (s < 60) snprintf(b, n, "%llds", s);
+    else if (s < 3600) snprintf(b, n, "%lldm", s / 60);
+    else snprintf(b, n, "%lldh", s / 3600);
 }
 
 static void draw_trap(const net_status_t *st, int64_t t)
 {
-    header("LAST TRAP", mode_icon(st));
-    char txt[48];
+    char txt[48], age[16] = "";
     int64_t at;
     portENTER_CRITICAL(&s_mux);
     strlcpy(txt, s_last_trap, sizeof(txt));
     at = s_last_trap_at;
     portEXIT_CRITICAL(&s_mux);
-    if (!txt[0]) {
-        line(1, "none yet");
-        return;
-    }
-    toast_t to = {0};
-    wrap(&to, txt);
-    for (int i = 0; i < 3; i++) line(1 + i, to.body[i]);
-    char b[24];
-    fmt_age(b, sizeof(b), t - at);
-    line_right(4, b);
+    if (txt[0]) fmt_age(age, sizeof(age), t - at);
+    header("TRAP", age);
+    body_text(txt[0] ? txt : "none yet");
 }
 
 static void draw_sys(const net_status_t *st, int64_t t)
 {
     char b[32];
-    header("SYSTEM", mode_icon(st));
+    header("SYS", mode_icon(st));
     int64_t s = t / 1000;
-    snprintf(b, sizeof(b), "up %lldd%02lldh%02lldm", s / 86400, s / 3600 % 24, s / 60 % 60);
-    line(1, b);
-    snprintf(b, sizeof(b), "heap %luk", (unsigned long)(esp_get_free_heap_size() / 1024));
-    line(2, b);
-    snprintf(b, sizeof(b), "cfg %s%s", cfg_source(), cfg_dirty() ? " *" : "");
-    line(3, b);
-    line(4, cfg_dirty() ? "* unsaved" : "saved");
+    if (s < 86400) snprintf(b, sizeof(b), "up %lldh%02lldm", s / 3600, s / 60 % 60);
+    else snprintf(b, sizeof(b), "up %lldd%02lldh", s / 86400, s / 3600 % 24);
+    row(1, b);
+    snprintf(b, sizeof(b), "%luk%s", (unsigned long)(esp_get_free_heap_size() / 1024), cfg_dirty() ? " unsav" : "");
+    row(2, b);
 }
 
 static void draw_toast(const toast_t *to)
 {
     header(to->title, NULL);
-    for (int i = 0; i < 3; i++) line(1 + i, to->body[i]);
+    if (to->line[0][0] || to->line[1][0]) {
+        row(1, to->line[0]);
+        row(2, to->line[1]);
+    } else {
+        body_text(to->text);
+    }
 }
 
 static void draw_reset(int64_t held)
 {
     char b[24];
-    header("RESET?", NULL);
-    line(1, "factory reset");
+    header("RESET", NULL);
+    row(1, "defaults");
     snprintf(b, sizeof(b), "in %llds", (RESET_HOLD_MS - held + 999) / 1000);
-    line(2, b);
-    line(3, "release=cancel");
+    row(2, b);
+}
+
+static void draw_splash(void)
+{
+    int w = ssd1306_width(), h = ssd1306_height();
+    const char *a = "SNMP", *b = "SIM";
+    ssd1306_clear();
+    ssd1306_fill_rect(0, 0, w, 1, true);
+    ssd1306_fill_rect(0, h - 1, w, 1, true);
+    ssd1306_fill_rect(0, 0, 1, h, true);
+    ssd1306_fill_rect(w - 1, 0, 1, h, true);
+    ssd1306_text((w - ssd1306_text_width(a, FONT_BIG)) / 2, 8, a, true, FONT_BIG);
+    ssd1306_text((w - ssd1306_text_width(b, FONT_BIG)) / 2, 21, b, true, FONT_BIG);
 }
 
 /* ---- task ------------------------------------------------------------- */
@@ -313,6 +351,7 @@ static void ui_task(void *arg)
     int64_t last_input = 0, last_draw = -REDRAW_MS, toast_until = 0, press_at = 0;
     bool pressed = false, reset_done = false, led_on = false;
     toast_t toast = {0};
+    int64_t splash_until = now_ms() + 2000;
 
     for (;;) {
         int64_t t = now_ms();
@@ -361,7 +400,7 @@ static void ui_task(void *arg)
             dirty = true;
         }
 
-        if (have_display && enabled && (dirty || t - last_draw >= REDRAW_MS)) {
+        if (have_display && enabled && t >= splash_until && (dirty || t - last_draw >= REDRAW_MS)) {
             net_status_t st;
             net_get_status(&st);
             ssd1306_clear();
@@ -371,7 +410,8 @@ static void ui_task(void *arg)
             else if (page == PAGE_TRAP) draw_trap(&st, t);
             else if (page == PAGE_SYS) draw_sys(&st, t);
             else draw_net(&st, t);
-            if (ssd1306_flush() != ESP_OK) ESP_LOGD(TAG, "flush failed");
+            esp_err_t fe = ssd1306_flush();
+            if (fe != ESP_OK) ESP_LOGW(TAG, "flush failed: %s", esp_err_to_name(fe));
             last_draw = t;
         }
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
@@ -389,12 +429,11 @@ void ui_start(void)
     cfg_lock();
     int sda = cfg_int("display.sda", 5), scl = cfg_int("display.scl", 6);
     int w = cfg_int("display.width", 72), h = cfg_int("display.height", 40);
+    int xo = cfg_int("display.x_offset", 30), yo = cfg_int("display.y_offset", 12);
     cfg_unlock();
-    bool ok = ssd1306_init(sda, scl, w, h) == ESP_OK;
+    bool ok = ssd1306_init(sda, scl, w, h, xo, yo) == ESP_OK;
     if (ok) {
-        ssd1306_clear();
-        ssd1306_text(0, 8, "SNMP SIM", true);
-        ssd1306_text(0, 20, "booting...", true);
+        draw_splash();
         ssd1306_flush();
     } else {
         ESP_LOGE(TAG, "OLED init failed, running headless");
