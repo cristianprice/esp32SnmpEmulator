@@ -1,4 +1,5 @@
 /* WiFi: STA with hotspot fallback (PLAN §8). Credentials are written to NVS only by net_set_wifi(). */
+#include "board.h"
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -67,7 +68,7 @@ static const char *reason_str(int r)
 
 static void netcfg_load(void)
 {
-    strlcpy(s_st.hostname, "snmpsim", sizeof(s_st.hostname));
+    strlcpy(s_st.hostname, BOARD_HOSTNAME, sizeof(s_st.hostname));
     nvs_handle_t h;
     if (nvs_open("netcfg", NVS_READONLY, &h) != ESP_OK) return;
     size_t len = sizeof(s_st.hostname);

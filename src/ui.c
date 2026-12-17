@@ -13,13 +13,15 @@
 #include "net.h"
 #include "snmp_agent.h"
 #include "trap_sender.h"
-#include "ssd1306.h"
+#include "display.h"
+#include "board.h"
 #include "ui.h"
 
 static const char *TAG = "ui";
 
-#define BTN_GPIO        9       /* BOOT button, active low */
-#define LED_GPIO        8       /* blue LED, active low */
+#define BTN_GPIO        BOARD_BTN_GPIO      /* BOOT button, active low */
+#define LED_GPIO        BOARD_LED_GPIO      /* -1: board has no user LED */
+#define LED_LEVEL(on)   ((on) ? !BOARD_LED_ACTIVE_LOW : BOARD_LED_ACTIVE_LOW)
 #define TICK_MS         50
 #define REDRAW_MS       250
 #define TOAST_MS        3000
@@ -79,7 +81,7 @@ static bool important(ev_type_t t)
 }
 
 /* Word-wrap text into up to max lines of the given font. Returns true when everything fit. */
-static bool wrap(const char *text, ssd1306_font_t f, char out[][24], int max)
+static bool wrap(const char *text, disp_font_t f, char out[][24], int max)
 {
     int line = 0;
     char cur[24] = "";
@@ -96,7 +98,7 @@ static bool wrap(const char *text, ssd1306_font_t f, char out[][24], int max)
         word[wl] = 0;
         char cand[48];
         snprintf(cand, sizeof(cand), "%s%s%s", cur, cur[0] ? " " : "", word);
-        if (ssd1306_text_width(cand, f) <= ssd1306_width() && strlen(cand) < sizeof(cur)) {
+        if (disp_text_width(cand, f) <= disp_width() && strlen(cand) < sizeof(cur)) {
             strcpy(cur, cand);
             p = e;
         } else if (!cur[0]) {
@@ -166,17 +168,17 @@ static void cfg_listener(unsigned changes)
 /* Inverted header row; falls back to the small font when the big one does not fit. */
 static void header(const char *left, const char *right)
 {
-    int w = ssd1306_width();
-    ssd1306_fill_rect(0, 0, w, BAR_H, true);
-    ssd1306_font_t f = FONT_BIG;
-    int rw = right && *right ? ssd1306_text_width(right, f) : 0;
-    if (ssd1306_text_width(left, f) + rw + 4 > w) {
+    int w = disp_width();
+    disp_fill_rect(0, 0, w, BAR_H, true);
+    disp_font_t f = FONT_BIG;
+    int rw = right && *right ? disp_text_width(right, f) : 0;
+    if (disp_text_width(left, f) + rw + 4 > w) {
         f = FONT_SMALL;
-        rw = right && *right ? ssd1306_text_width(right, f) : 0;
+        rw = right && *right ? disp_text_width(right, f) : 0;
     }
     int y = f == FONT_BIG ? TOP : TOP + 1;
-    ssd1306_text(1, y, left, false, f);
-    if (rw) ssd1306_text(w - rw - 1, y, right, false, f);
+    disp_text(1, y, left, false, f);
+    if (rw) disp_text(w - rw - 1, y, right, false, f);
 }
 
 /* Body row 1 or 2 in the big font, or the small font (vertically centred) when too wide. */
@@ -184,8 +186,8 @@ static void row(int n, const char *s)
 {
     if (!s || !*s) return;
     int y = TOP + n * ROW_H;
-    if (ssd1306_text_width(s, FONT_BIG) <= ssd1306_width()) ssd1306_text(0, y, s, true, FONT_BIG);
-    else ssd1306_text(0, y + 1, s, true, FONT_SMALL);
+    if (disp_text_width(s, FONT_BIG) <= disp_width()) disp_text(0, y, s, true, FONT_BIG);
+    else disp_text(0, y + 1, s, true, FONT_SMALL);
 }
 
 /* Free text under the header: two big rows if it fits, else three small rows. */
@@ -198,7 +200,7 @@ static void body_text(const char *text)
         return;
     }
     wrap(text, FONT_SMALL, l, 3);
-    for (int i = 0; i < 3; i++) ssd1306_text(0, BAR_H + 1 + i * 8, l[i], true, FONT_SMALL);
+    for (int i = 0; i < 3; i++) disp_text(0, BAR_H + 1 + i * 8, l[i], true, FONT_SMALL);
 }
 
 static const char *mode_icon(const net_status_t *st)
@@ -321,15 +323,16 @@ static void draw_reset(int64_t held)
 
 static void draw_splash(void)
 {
-    int w = ssd1306_width(), h = ssd1306_height();
+    int w = disp_width(), h = disp_height();
     const char *a = "SNMP", *b = "SIM";
-    ssd1306_clear();
-    ssd1306_fill_rect(0, 0, w, 1, true);
-    ssd1306_fill_rect(0, h - 1, w, 1, true);
-    ssd1306_fill_rect(0, 0, 1, h, true);
-    ssd1306_fill_rect(w - 1, 0, 1, h, true);
-    ssd1306_text((w - ssd1306_text_width(a, FONT_BIG)) / 2, 8, a, true, FONT_BIG);
-    ssd1306_text((w - ssd1306_text_width(b, FONT_BIG)) / 2, 21, b, true, FONT_BIG);
+    disp_clear();
+    disp_fill_rect(0, 0, w, 1, true);
+    disp_fill_rect(0, h - 1, w, 1, true);
+    disp_fill_rect(0, 0, 1, h, true);
+    disp_fill_rect(w - 1, 0, 1, h, true);
+    int y = (h - 23) / 2;
+    disp_text((w - disp_text_width(a, FONT_BIG)) / 2, y, a, true, FONT_BIG);
+    disp_text((w - disp_text_width(b, FONT_BIG)) / 2, y + 13, b, true, FONT_BIG);
 }
 
 /* ---- task ------------------------------------------------------------- */
@@ -346,7 +349,7 @@ static void ui_task(void *arg)
 {
     bool have_display = arg != NULL;
     bool enabled = display_enabled();
-    if (have_display && !enabled) ssd1306_power(false);
+    if (have_display && !enabled) disp_power(false);
     int page = PAGE_NET;
     int64_t last_input = 0, last_draw = -REDRAW_MS, toast_until = 0, press_at = 0;
     bool pressed = false, reset_done = false, led_on = false;
@@ -359,7 +362,9 @@ static void ui_task(void *arg)
 
         bool want_led = t < s_led_until;
         if (want_led != led_on) {
-            gpio_set_level(LED_GPIO, want_led ? 0 : 1);
+#if BOARD_LED_GPIO >= 0
+            gpio_set_level(LED_GPIO, LED_LEVEL(want_led));
+#endif
             led_on = want_led;
         }
 
@@ -391,7 +396,7 @@ static void ui_task(void *arg)
         if (s_display_changed) {
             s_display_changed = false;
             enabled = display_enabled();
-            if (have_display) ssd1306_power(enabled);
+            if (have_display) disp_power(enabled);
             dirty = true;
         }
 
@@ -403,14 +408,14 @@ static void ui_task(void *arg)
         if (have_display && enabled && t >= splash_until && (dirty || t - last_draw >= REDRAW_MS)) {
             net_status_t st;
             net_get_status(&st);
-            ssd1306_clear();
+            disp_clear();
             if (pressed && t - press_at >= 1000 && !reset_done) draw_reset(t - press_at);
             else if (t < toast_until) draw_toast(&toast);
             else if (page == PAGE_SNMP) draw_snmp(&st);
             else if (page == PAGE_TRAP) draw_trap(&st, t);
             else if (page == PAGE_SYS) draw_sys(&st, t);
             else draw_net(&st, t);
-            esp_err_t fe = ssd1306_flush();
+            esp_err_t fe = disp_flush();
             if (fe != ESP_OK) ESP_LOGW(TAG, "flush failed: %s", esp_err_to_name(fe));
             last_draw = t;
         }
@@ -422,21 +427,25 @@ void ui_start(void)
 {
     gpio_config_t btn = { .pin_bit_mask = 1ULL << BTN_GPIO, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
     gpio_config(&btn);
+#if BOARD_LED_GPIO >= 0
     gpio_config_t led = { .pin_bit_mask = 1ULL << LED_GPIO, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&led);
-    gpio_set_level(LED_GPIO, 1);
+    gpio_set_level(LED_GPIO, LED_LEVEL(false));
+#endif
 
     cfg_lock();
-    int sda = cfg_int("display.sda", 5), scl = cfg_int("display.scl", 6);
-    int w = cfg_int("display.width", 72), h = cfg_int("display.height", 40);
-    int xo = cfg_int("display.x_offset", 30), yo = cfg_int("display.y_offset", 12);
+    disp_cfg_t dc = {
+        .sda = cfg_int("display.sda", BOARD_DISP_SDA), .scl = cfg_int("display.scl", BOARD_DISP_SCL),
+        .w = cfg_int("display.width", BOARD_DISP_W), .h = cfg_int("display.height", BOARD_DISP_H),
+        .xoff = cfg_int("display.x_offset", BOARD_DISP_XOFF), .yoff = cfg_int("display.y_offset", BOARD_DISP_YOFF),
+    };
     cfg_unlock();
-    bool ok = ssd1306_init(sda, scl, w, h, xo, yo) == ESP_OK;
+    bool ok = disp_init(&dc) == ESP_OK;
     if (ok) {
         draw_splash();
-        ssd1306_flush();
+        disp_flush();
     } else {
-        ESP_LOGE(TAG, "OLED init failed, running headless");
+        ESP_LOGE(TAG, "display init failed, running headless");
     }
     s_toasts = xQueueCreate(TOAST_DEPTH, sizeof(toast_t));
     events_set_sink(event_sink);

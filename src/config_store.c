@@ -1,3 +1,4 @@
+#include "board.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,7 +248,7 @@ bool cfg_validate(const cJSON *root, char *err, size_t n)
     if (!mib_build(root, NULL, err, n)) return false;
 
     if (!opt_object(root, "display", &sec, err, n)) return false;
-    if (sec && !(opt_int(sec, "sda", 0, 21, "display", err, n) && opt_int(sec, "scl", 0, 21, "display", err, n) &&
+    if (sec && !(opt_int(sec, "sda", 0, BOARD_GPIO_MAX, "display", err, n) && opt_int(sec, "scl", 0, BOARD_GPIO_MAX, "display", err, n) &&
                  opt_int(sec, "width", 8, 128, "display", err, n) && opt_int(sec, "height", 8, 64, "display", err, n) &&
                  opt_int(sec, "x_offset", 0, 120, "display", err, n) && opt_int(sec, "y_offset", 0, 56, "display", err, n)))
         return false;
