@@ -42,8 +42,11 @@ void cfg_add_listener(cfg_listener_t fn)
     if (s_nlisteners < MAX_LISTENERS) s_listeners[s_nlisteners++] = fn;
 }
 
+/* Every caller swaps in a new tree, and the MIB view holds pointers into the old one,
+ * so a structural change always requires a MIB rebuild. */
 static void notify(unsigned changes)
 {
+    if (changes != CFG_CH_VALUES) changes |= CFG_CH_MIB;
     for (int i = 0; i < s_nlisteners; i++) s_listeners[i](changes);
 }
 
