@@ -1,8 +1,8 @@
 # esp32SnmpEmulator
 
-Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (1.14" LCD) that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
+Firmware for an **ESP32-C3 OLED**, **Waveshare ESP32-S3-GEEK**, or **Pocket-Dongle-S3 N16R8** that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** for network configuration.
 
-> **Implemented on both build targets:** SNMP v1/v2c/v3, editable MIB-II overrides, on-demand traps and informs, MCP configuration, Wi-Fi with hotspot fallback, and an on-device status UI.
+> The build targets share SNMP v1/v2c/v3, editable MIB-II overrides, on-demand traps and informs, MCP configuration, Wi-Fi with hotspot fallback, and an on-device status UI.
 
 ## Features
 
@@ -22,19 +22,18 @@ Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (
 
 ## Hardware
 
-Two boards are supported from the same sources. Pins and defaults are in `include/board.h`. The board is chosen from the build target, or explicitly with `-DBOARD_ESP32C3_OLED` / `-DBOARD_ESP32S3_GEEK`.
+Pins and defaults for each build target are in `include/board.h`.
 
-| Item | ESP32-C3 OLED (`esp32c3`) | Waveshare ESP32-S3-GEEK (`esp32s3geek`) |
-|---|---|---|
-| SoC | ESP32-C3, 4 MB flash | ESP32-S3, 16 MB flash, 2 MB PSRAM |
-| Display | SSD1306 72×40, I²C 0x3C, SDA GPIO5, SCL GPIO6. The panel is a window at (30, 12) of the controller's 128×64 RAM | ST7789 1.14" IPS 240×135, SPI: MOSI 11, SCLK 12, CS 10, DC 8, RST 9, backlight 7 |
-| Button | BOOT (GPIO9) | BOOT (GPIO0) |
-| LED | GPIO8 (active low) | none |
-| Default hostname | `snmpsim` | `snmpsim-s3` |
-| Partitions | `partitions.csv` (2 MB app, ~2 MB LittleFS) | `partitions_16mb.csv` (4 MB app, 4 MB LittleFS) |
-| USB | native USB-Serial-JTAG (`/dev/ttyACM0`) | native USB-Serial-JTAG (`/dev/ttyACM0`) |
+| Item | ESP32-C3 OLED (`esp32c3`) | Waveshare ESP32-S3-GEEK (`esp32s3geek`) | Pocket-Dongle-S3 N16R8 (`esp32s3pocket`) |
+|---|---|---|---|
+| SoC | ESP32-C3, 4 MB flash | ESP32-S3, 16 MB flash, 2 MB quad PSRAM | ESP32-S3, 16 MB flash, 8 MB octal PSRAM |
+| Display | SSD1306 72×40, I²C 0x3C, SDA 5, SCL 6; RAM offset (30, 12) | ST7789 1.14" IPS 240×135, SPI: MOSI 11, SCLK 12, CS 10, DC 8, RST 9, backlight 7 | ST7735S 0.96" 160×80 (landscape), SPI: MOSI 11, SCLK 10, CS 12, DC 13, RST 14; fixed backlight |
+| Button | BOOT (GPIO9) | BOOT (GPIO0) | BOOT (GPIO0) |
+| Trap LED | GPIO8 (active low) | none | none |
+| Default hostname | `snmpsim` | `snmpsim-s3` | `snmpsim-pocket` |
+| Partitions | `partitions.csv` (2 MB app, ~2 MB LittleFS) | `partitions_16mb.csv` (4 MB app, 4 MB LittleFS) | `partitions_16mb.csv` (4 MB app, 4 MB LittleFS) |
 
-On the GEEK, the ST7789 driver scales the shared 80×45 UI framebuffer 3× to fill the 240×135 LCD, drawn white on dark blue. It retains the same status pages, event toasts and BOOT button controls as the C3; only the C3 has a trap activity LED.
+All three targets use native USB-Serial-JTAG (`/dev/ttyACM0`). The GEEK scales its 80×45 UI framebuffer 3×; the Pocket scales its 80×40 framebuffer 2×. Both use the same status pages, event toasts and BOOT controls as the C3.
 
 ### Display, button and LED
 
@@ -48,9 +47,9 @@ On the GEEK, the ST7789 driver scales the shared 80×45 UI framebuffer 3× to fi
 - **Mode icon:** the other pages show it top right: `W` = WiFi, `A` = hotspot, `A~` = hotspot while the saved network is retried.
 - **Toasts:** events appear for 3 s (connected, hotspot on, config saved, trap sent/failed, MCP changes...). A press dismisses a toast.
 - **Long press (5 s)** loads the factory defaults **into RAM**. A countdown is shown, and releasing early cancels. Flash is not changed until `save_config`.
-- **LED** blinks on every trap or inform sent (C3 only; the GEEK has no user LED).
+- **LED** blinks on every trap or inform sent (C3 only).
 - **Display on/off:** set `display.enabled` with `update_config`.
-- **Display geometry:** the optional keys `sda`, `scl`, `width`, `height`, `x_offset` and `y_offset` in `display` are read at boot. When absent, the board defaults from `board.h` apply. On the C3, other small SSD1306 panels only need these values changed. On the GEEK, `width`/`height` are logical pixels (at most 80×45).
+- **Display geometry:** the optional keys `sda`, `scl`, `width`, `height`, `x_offset` and `y_offset` in `display` are read at boot. When absent, the board defaults apply. On the C3, other small SSD1306 panels only need these values changed. On the S3 displays, `width`/`height` are logical pixels (at most 80×45 on the GEEK and 80×40 on the Pocket).
 - **Fonts:** pages use a bold 6x10 font (X11 Schumacher Clean Bold). Text that doesn't fit falls back to a 5x7 font.
 
 ## Build & flash
@@ -64,7 +63,7 @@ pio run -t uploadfs          # flash LittleFS image with data/config.json (optio
 pio device monitor           # serial log
 ```
 
-For the Waveshare ESP32-S3-GEEK, add `-e esp32s3geek` to each command, for example `pio run -e esp32s3geek -t upload`. Its sdkconfig overrides (16 MB flash, PSRAM, 16 MB partition table) are in `sdkconfig.defaults.esp32s3`, which ESP-IDF loads automatically for the S3 target.
+For the Waveshare ESP32-S3-GEEK, add `-e esp32s3geek` to each command. For the **Pocket-Dongle-S3 N16R8**, use `-e esp32s3pocket`, for example `pio run -e esp32s3pocket -t upload`. Its SDK configuration overrides the GEEK's quad PSRAM setting with octal PSRAM. Do not use this profile for a Pocket variant with different flash or PSRAM.
 
 On a new board, run `uploadfs` once: without a formatted LittleFS partition the device runs on the built-in defaults and `save_config` cannot persist anything.
 
@@ -135,7 +134,7 @@ snmpwalk -v3 -l authPriv -u simuser -a SHA -A authpass123 -x AES -X privpass123 
 snmpset  -v2c -c private snmpsim.local 1.3.6.1.4.1.99999.1.2.0 s "degraded"
 ```
 
-To connect an MCP client, point it at `http://<device-ip>:8080/mcp` (Streamable HTTP transport, JSON responses, no authentication). On a fresh board, join its `snmpsim-XXXX` hotspot and use `http://192.168.4.1:8080/mcp`. To move the board onto your Wi-Fi, call `set_wifi` from the hotspot, then reconnect the client to that network and use the IP shown on the board. The default LAN names are `snmpsim.local` (C3) and `snmpsim-s3.local` (S3-GEEK).
+To connect an MCP client, point it at `http://<device-ip>:8080/mcp` (Streamable HTTP transport, JSON responses, no authentication). On a fresh board, join its `snmpsim-XXXX` hotspot and use `http://192.168.4.1:8080/mcp`. To move the board onto your Wi-Fi, call `set_wifi` from the hotspot, then reconnect the client to that network and use the IP shown on the board. Default LAN names are `snmpsim.local` (C3), `snmpsim-s3.local` (GEEK), and `snmpsim-pocket.local` (Pocket).
 
 Use a read-only request to check MCP before enabling the simulator:
 
@@ -231,11 +230,11 @@ src/
   ui.*             display pages + toasts, BOOT button, LED
   display.*        1-bit framebuffer, 5x7 + bold 6x10 fonts (font_big.h), panel backend interface
   ssd1306.c        SSD1306 I2C panel backend (ESP32-C3 OLED)
-  st7789.c         ST7789 SPI panel backend, 3x scaled (ESP32-S3-GEEK)
+  spi_lcd.c        ST7789 (GEEK) and ST7735S (Pocket) SPI panel backend
 include/board.h    per-board pins and defaults
 data/config.json   default configuration
 partitions.csv     nvs, app, littlefs (4 MB, C3)
-partitions_16mb.csv  nvs, app, littlefs (16 MB, S3-GEEK)
+partitions_16mb.csv  nvs, app, littlefs (16 MB S3 boards)
 sdkconfig.defaults(.esp32s3)  common / S3-specific sdkconfig
 ```
 

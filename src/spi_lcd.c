@@ -1,9 +1,10 @@
-/* ST7789 SPI panel backend: each framebuffer pixel is drawn as a BOARD_LCD_SCALE square in two colours. */
+/* ST77xx SPI panel backend: each framebuffer pixel is drawn as a BOARD_LCD_SCALE square in two colours. */
 #include "board.h"
-#if BOARD_DISPLAY == DISPLAY_ST7789
+#if BOARD_DISPLAY == DISPLAY_ST7789 || BOARD_DISPLAY == DISPLAY_ST7735
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_lcd_panel_commands.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
@@ -15,8 +16,14 @@
 static const char *TAG = "ui";
 
 #define SPI_HOST_ID  SPI2_HOST
-#define PCLK_HZ      (40 * 1000 * 1000)
 #define MAX_LW       (128 / 8)
+#if BOARD_DISPLAY == DISPLAY_ST7735
+#define PANEL_NAME "ST7735S"
+#define PANEL_COLOR_ORDER LCD_RGB_ELEMENT_ORDER_BGR
+#else
+#define PANEL_NAME "ST7789"
+#define PANEL_COLOR_ORDER LCD_RGB_ELEMENT_ORDER_RGB
+#endif
 
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_done;
@@ -47,6 +54,36 @@ static esp_err_t fill_screen(uint16_t colour)
     return ESP_OK;
 }
 
+static esp_err_t init_controller(esp_lcd_panel_io_handle_t io)
+{
+    esp_err_t err = esp_lcd_panel_reset(s_panel);
+    if (err != ESP_OK) return err;
+#if BOARD_DISPLAY == DISPLAY_ST7735
+    /* The ST7789 draw/window operations are compatible, but its RAMCTRL and
+     * COLMOD settings are not. Bring up the ST7735S in 16-bit normal mode. */
+    vTaskDelay(pdMS_TO_TICKS(120));
+    err = esp_lcd_panel_io_tx_param(io, LCD_CMD_SLPOUT, NULL, 0);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(120));
+    const uint8_t rgb565 = 0x05;
+    err = esp_lcd_panel_io_tx_param(io, LCD_CMD_COLMOD, &rgb565, sizeof(rgb565));
+    if (err != ESP_OK) return err;
+    err = esp_lcd_panel_io_tx_param(io, LCD_CMD_NORON, NULL, 0);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(10));
+#else
+    err = esp_lcd_panel_init(s_panel);
+    if (err != ESP_OK) return err;
+#endif
+
+    /* Both landscape layouts use MADCTL MV|MX, with board-specific RAM offsets. */
+    err = esp_lcd_panel_invert_color(s_panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_swap_xy(s_panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_mirror(s_panel, true, false);
+    if (err == ESP_OK) err = esp_lcd_panel_set_gap(s_panel, BOARD_LCD_X_GAP, BOARD_LCD_Y_GAP);
+    return err;
+}
+
 esp_err_t disp_panel_init(const disp_cfg_t *c)
 {
     if (c->w * BOARD_LCD_SCALE > BOARD_LCD_W || c->h * BOARD_LCD_SCALE > BOARD_LCD_H || c->w > MAX_LW * 8 || c->h > 64)
@@ -56,9 +93,11 @@ esp_err_t disp_panel_init(const disp_cfg_t *c)
     s_x0 = (BOARD_LCD_W - s_w * BOARD_LCD_SCALE) / 2;
     s_y0 = (BOARD_LCD_H - s_h * BOARD_LCD_SCALE) / 2;
 
+#if BOARD_LCD_BL >= 0
     gpio_config_t bl = { .pin_bit_mask = 1ULL << BOARD_LCD_BL, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&bl);
     gpio_set_level(BOARD_LCD_BL, 0);
+#endif
 
     size_t strip_px = BOARD_LCD_W * BOARD_LCD_SCALE;
     spi_bus_config_t bus = {
@@ -73,31 +112,26 @@ esp_err_t disp_panel_init(const disp_cfg_t *c)
 
     esp_lcd_panel_io_handle_t io;
     esp_lcd_panel_io_spi_config_t ioc = {
-        .dc_gpio_num = BOARD_LCD_DC, .cs_gpio_num = BOARD_LCD_CS, .pclk_hz = PCLK_HZ,
+        .dc_gpio_num = BOARD_LCD_DC, .cs_gpio_num = BOARD_LCD_CS, .pclk_hz = BOARD_LCD_PCLK_HZ,
         .lcd_cmd_bits = 8, .lcd_param_bits = 8, .spi_mode = 0, .trans_queue_depth = 4,
         .on_color_trans_done = on_done,
     };
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI_HOST_ID, &ioc, &io);
     if (err != ESP_OK) return err;
     esp_lcd_panel_dev_config_t pc = {
-        .reset_gpio_num = BOARD_LCD_RST, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16,
+        .reset_gpio_num = BOARD_LCD_RST, .rgb_ele_order = PANEL_COLOR_ORDER, .bits_per_pixel = 16,
     };
     err = esp_lcd_new_panel_st7789(io, &pc, &s_panel);
     if (err != ESP_OK) return err;
-    /* Landscape as in Waveshare's driver (MADCTL MV|MX): 240x135 window at (40, 53) of the controller RAM */
-    esp_lcd_panel_reset(s_panel);
-    esp_lcd_panel_init(s_panel);
-    esp_lcd_panel_invert_color(s_panel, true);
-    esp_lcd_panel_swap_xy(s_panel, true);
-    esp_lcd_panel_mirror(s_panel, true, false);
-    esp_lcd_panel_set_gap(s_panel, BOARD_LCD_X_GAP, BOARD_LCD_Y_GAP);
-    err = fill_screen(BOARD_LCD_BG);
+    err = init_controller(io);
+    if (err == ESP_OK) err = fill_screen(BOARD_LCD_BG);
     if (err == ESP_OK) err = disp_panel_power(true);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "ST7789 init failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "%s init failed: %s", PANEL_NAME, esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "ST7789 %dx%d, %dx%d framebuffer scaled x%d", BOARD_LCD_W, BOARD_LCD_H, s_w, s_h, BOARD_LCD_SCALE);
+    ESP_LOGI(TAG, "%s %dx%d, %dx%d framebuffer scaled x%d", PANEL_NAME,
+             BOARD_LCD_W, BOARD_LCD_H, s_w, s_h, BOARD_LCD_SCALE);
     return ESP_OK;
 }
 
@@ -130,7 +164,9 @@ esp_err_t disp_panel_power(bool on)
 {
     if (!s_panel) return ESP_ERR_INVALID_STATE;
     esp_err_t err = esp_lcd_panel_disp_on_off(s_panel, on);
+#if BOARD_LCD_BL >= 0
     gpio_set_level(BOARD_LCD_BL, on ? 1 : 0);
+#endif
     return err;
 }
 #endif
