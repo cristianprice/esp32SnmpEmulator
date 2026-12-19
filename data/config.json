@@ -6,7 +6,14 @@
     "contact": "admin@example.com"
   },
   "mcp": {
-    "port": 80
+    "port": 8080
+  },
+  "http_sim": {
+    "http_enabled": false,
+    "https_enabled": false,
+    "http_port": 80,
+    "https_port": 443,
+    "routes": []
   },
   "agent": {
     "port": 161,

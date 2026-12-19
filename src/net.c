@@ -371,7 +371,6 @@ void net_start(void)
         mdns_hostname_set(s_st.hostname);
         mdns_instance_name_set("ESP32-C3 SNMP simulator");
         mdns_service_add(NULL, "_snmp", "_udp", 161, NULL, 0);
-        mdns_service_add(NULL, "_mcp", "_tcp", 80, NULL, 0);
     }
     xTaskCreate(net_task, "net", 4096, NULL, 4, NULL);
 }

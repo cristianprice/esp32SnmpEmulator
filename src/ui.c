@@ -385,7 +385,8 @@ static void ui_task(void *arg)
         } else if (pressed && !reset_done && t - press_at >= RESET_HOLD_MS) {
             reset_done = true;
             ESP_LOGW(TAG, "button held %ds: factory defaults into RAM", RESET_HOLD_MS / 1000);
-            cfg_factory_reset();
+            char err[128] = "";
+            if (!cfg_factory_reset(err, sizeof(err))) ESP_LOGE(TAG, "factory reset failed: %s", err);
         }
 
         if (page != PAGE_NET && t - last_input > HOME_IDLE_MS) {

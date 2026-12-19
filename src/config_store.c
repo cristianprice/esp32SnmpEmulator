@@ -1,4 +1,5 @@
 #include "board.h"
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include "mib_value.h"
 #include "snmp_types.h"
 #include "events.h"
+#include "http_sim.h"
 
 static const char *TAG = "cfg";
 
@@ -224,6 +226,7 @@ bool cfg_validate(const cJSON *root, char *err, size_t n)
 
     if (!opt_object(root, "mcp", &sec, err, n)) return false;
     if (sec && !opt_int(sec, "port", 1, 65535, "mcp", err, n)) return false;
+    if (!http_sim_validate(root, err, n)) return false;
 
     if (!opt_object(root, "agent", &sec, err, n)) return false;
     if (sec) {
@@ -286,6 +289,11 @@ static char *read_file(const char *path, char *err, size_t n)
     if (!buf) { fclose(f); snprintf(err, n, "out of memory"); return NULL; }
     size_t got = fread(buf, 1, (size_t)st.st_size, f);
     fclose(f);
+    if (got != (size_t)st.st_size) {
+        free(buf);
+        snprintf(err, n, "%s: incomplete read", path);
+        return NULL;
+    }
     buf[got] = 0;
     return buf;
 }
@@ -316,15 +324,13 @@ static cJSON *load_defaults(void)
     return root;
 }
 
-static void install(cJSON *root, const char *source, unsigned changes)
+static bool apply_http_config(const cJSON *root, char *err, size_t n)
 {
-    cfg_lock();
-    cJSON *old = s_root;
-    s_root = root;
-    s_source = source;
-    notify(changes);
-    cJSON_Delete(old);
-    cfg_unlock();
+    /* An unrelated config edit must not rebuild route snapshots or restart listeners. */
+    const cJSON *have = cJSON_GetObjectItemCaseSensitive(s_root, "http_sim");
+    const cJSON *want = cJSON_GetObjectItemCaseSensitive(root, "http_sim");
+    return ((!have && !want) || (have && want && cJSON_Compare(have, want, true))) ||
+           http_sim_apply(root, err, n);
 }
 
 static cJSON *load_from_flash(char *err, size_t n)
@@ -371,8 +377,11 @@ esp_err_t cfg_init(void)
 
 bool cfg_replace(cJSON *candidate, unsigned changes, char *err, size_t n)
 {
-    if (!cfg_validate(candidate, err, n)) return false;
     cfg_lock();
+    if (!cfg_validate(candidate, err, n) || !apply_http_config(candidate, err, n)) {
+        cfg_unlock();
+        return false;
+    }
     cJSON *old = s_root;
     s_root = candidate;
     s_dirty = true;
@@ -413,6 +422,7 @@ static unsigned section_change(const char *section)
     if (!strcmp(section, "display")) return CFG_CH_DISPLAY;
     if (!strcmp(section, "logging")) return CFG_CH_LOG;
     if (!strcmp(section, "mcp")) return CFG_CH_MCP;
+    if (!strcmp(section, "http_sim")) return CFG_CH_HTTP;
     return CFG_CH_ALL;
 }
 
@@ -421,6 +431,11 @@ bool cfg_merge_patch(const char *section, const cJSON *patch, char *err, size_t 
     if (!cJSON_IsObject(patch)) { snprintf(err, n, "patch must be a JSON object"); return false; }
     cfg_lock();
     cJSON *copy = cJSON_Duplicate(s_root, true);
+    if (!copy) {
+        cfg_unlock();
+        snprintf(err, n, "out of memory");
+        return false;
+    }
     cJSON *target = copy;
     if (section && *section) {
         target = cJSON_GetObjectItemCaseSensitive(copy, section);
@@ -441,10 +456,15 @@ esp_err_t cfg_save(char *err, size_t n)
 {
     if (!s_storage_ok) { snprintf(err, n, "LittleFS not mounted; cannot save"); return ESP_ERR_INVALID_STATE; }
     cfg_lock();
-    char *text = cJSON_Print(s_root);
-    cfg_unlock();
-    if (!text) { snprintf(err, n, "out of memory"); return ESP_ERR_NO_MEM; }
+    char *text = cJSON_PrintUnformatted(s_root);
+    if (!text) { cfg_unlock(); snprintf(err, n, "out of memory"); return ESP_ERR_NO_MEM; }
     size_t len = strlen(text);
+    if (len > CFG_MAX_SIZE) {
+        cJSON_free(text);
+        cfg_unlock();
+        snprintf(err, n, "configuration exceeds the LittleFS load size limit");
+        return ESP_ERR_INVALID_SIZE;
+    }
     esp_err_t res = ESP_OK;
     FILE *f = fopen(CFG_TMP_PATH, "w");
     if (!f) {
@@ -452,7 +472,7 @@ esp_err_t cfg_save(char *err, size_t n)
         res = ESP_FAIL;
     } else {
         bool ok = fwrite(text, 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
-        fclose(f);
+        if (fclose(f) != 0) ok = false;
         if (!ok || rename(CFG_TMP_PATH, CFG_PATH) != 0) {
             unlink(CFG_TMP_PATH);
             snprintf(err, n, "write/rename failed");
@@ -461,10 +481,11 @@ esp_err_t cfg_save(char *err, size_t n)
     }
     cJSON_free(text);
     if (res == ESP_OK) {
-        cfg_lock();
         s_dirty = false;
         s_source = "flash";
-        cfg_unlock();
+    }
+    cfg_unlock();
+    if (res == ESP_OK) {
         ESP_LOGI(TAG, "config saved (%u bytes)", (unsigned)len);
         events_post(EV_CFG_SAVED, "CONFIG SAVED");
     } else {
@@ -476,22 +497,63 @@ esp_err_t cfg_save(char *err, size_t n)
 
 bool cfg_reload(char *err, size_t n)
 {
-    cJSON *root = load_from_flash(err, n);
-    if (!root) return false;
-    install(root, "flash", CFG_CH_ALL);
     cfg_lock();
+    cJSON *root = load_from_flash(err, n);
+    if (!root || !apply_http_config(root, err, n)) {
+        cJSON_Delete(root);
+        cfg_unlock();
+        return false;
+    }
+    cJSON *old = s_root;
+    s_root = root;
+    s_source = "flash";
     s_dirty = false;
+    notify(CFG_CH_ALL);
+    cJSON_Delete(old);
     cfg_unlock();
     events_post(EV_CFG_LOADED, "CFG RELOADED");
     return true;
 }
 
-void cfg_factory_reset(void)
+bool cfg_factory_reset(char *err, size_t n)
 {
-    install(load_defaults(), "defaults", CFG_CH_ALL);
     cfg_lock();
-    s_dirty = true;
+    cJSON *root = load_defaults();
+    bool ok = root && cfg_replace(root, CFG_CH_ALL, err, n);
+    if (ok) s_source = "defaults";
+    else cJSON_Delete(root);
     cfg_unlock();
+    if (!ok) return false;
     ESP_LOGW(TAG, "factory defaults loaded into RAM (not saved)");
     events_post(EV_CFG_LOADED, "DEFAULTS (RAM)");
+    return true;
+}
+
+static bool has_payload(const cJSON *root, const char *id)
+{
+    const cJSON *routes = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "http_sim"), "routes");
+    const cJSON *route;
+    cJSON_ArrayForEach(route, routes) {
+        if (!strcmp(id, cfg_str_of(route, "payload", ""))) return true;
+    }
+    return false;
+}
+
+bool cfg_payload_can_remove(const char *id, char *err, size_t n)
+{
+    if (has_payload(s_root, id)) ERR("payload is referenced by an active route");
+    /* Unsaved edits may remove a live reference that reload_config can still restore. */
+    struct stat st;
+    if (stat(CFG_PATH, &st) != 0 && errno == ENOENT) return true;
+    char *text = read_file(CFG_PATH, err, n);
+    cJSON *saved = text ? cJSON_ParseWithOpts(text, NULL, true) : NULL;
+    free(text);
+    if (!cJSON_IsObject(saved)) {
+        cJSON_Delete(saved);
+        ERR("cannot verify references in the saved config");
+    }
+    bool referenced = has_payload(saved, id);
+    cJSON_Delete(saved);
+    if (referenced) ERR("payload is referenced by a saved route");
+    return true;
 }

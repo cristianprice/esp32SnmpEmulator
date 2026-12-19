@@ -15,6 +15,7 @@ Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (
   - Any number of v1/v2c **communities** (up to 16), each `ro` or `rw`, and up to 8 **v3 users** with per-user `ro`/`rw` access. Both can be created and deleted through MCP.
 - **Traps / informs** (v1, v2c, v3) are sent **only** when the LLM calls the `send_trap` MCP tool. The receivers are given in each call, and nothing is sent automatically.
 - **MCP server** (JSON-RPC over HTTP, `POST /mcp`, no authentication). It provides tools to inspect and edit config, scalars, tables, rows, values, MIB-II overrides, communities and v3 users, plus walk, send traps, WiFi and reboot (see [MCP tools](#mcp-tools)).
+- **HTTP(S) simulator:** opt-in HTTP and HTTPS listeners run alongside SNMP and MCP, serving configurable routes and streaming large response bodies from LittleFS.
 - **Networking:** connects to the saved Wi-Fi network and advertises SNMP and MCP via mDNS. If no network is saved or the connection fails, it falls back to an open hotspot `snmpsim-XXXX` at `192.168.4.1`. It retries the saved network in the background when no hotspot clients are connected.
 - **Display** (OLED or LCD) shows the mode (WIFI / HOTSPOT), SSID and IP, plus short messages for network and agent events.
 - **Logging** goes to USB serial and the display only. Logs are never written to flash.
@@ -84,6 +85,7 @@ Main sections:
 | `agent` | UDP port, enterprise OID, allowed versions, communities, v3 engine ID and users |
 | `mib` | exported `scalars` and `tables` (columns, index, rows, values): enterprise objects plus MIB-II overrides |
 | `display`, `logging`, `mcp` | Display settings, log levels, MCP port |
+| `http_sim` | HTTP/HTTPS enable flags, ports and route metadata with LittleFS payload IDs |
 
 Communities and v3 users:
 
@@ -133,7 +135,16 @@ snmpwalk -v3 -l authPriv -u simuser -a SHA -A authpass123 -x AES -X privpass123 
 snmpset  -v2c -c private snmpsim.local 1.3.6.1.4.1.99999.1.2.0 s "degraded"
 ```
 
-To connect an MCP client, point it at `http://<device-ip>/mcp` (Streamable HTTP transport, JSON responses, no authentication). `GET /` returns the device status as JSON.
+To connect an MCP client, point it at `http://<device-ip>:8080/mcp` (Streamable HTTP transport, JSON responses, no authentication). On a fresh board, join its `snmpsim-XXXX` hotspot and use `http://192.168.4.1:8080/mcp`. To move the board onto your Wi-Fi, call `set_wifi` from the hotspot, then reconnect the client to that network and use the IP shown on the board. The default LAN names are `snmpsim.local` (C3) and `snmpsim-s3.local` (S3-GEEK).
+
+Use a read-only request to check MCP before enabling the simulator:
+
+```sh
+curl -fsS http://192.168.4.1:8080/mcp -H 'Content-Type: application/json' -d \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_http_status","arguments":{}}}'
+```
+
+An HTTP or HTTPS port of `0` in the result means that listener is off. `GET /` on the MCP port returns general device status.
 
 ## MCP tools
 
@@ -149,14 +160,43 @@ All edits apply immediately to the RAM config; call `save_config` to persist the
 | Communities | `list_communities`, `add_community`, `update_community`, `remove_community` |
 | v3 users | `list_v3_users`, `add_v3_user`, `update_v3_user`, `remove_v3_user`, `get_v3_engine` |
 | Traps | `send_trap` |
+| HTTP(S) | `get_http_status`, `list_http_routes`, `get_http_route`, `add_http_route`, `update_http_route`, `remove_http_route` |
+| HTTP payloads | `begin_http_payload`, `append_http_payload`, `finish_http_payload`, `abort_http_payload`, `list_http_payloads`, `remove_http_payload` |
+| HTTPS identity | `generate_http_tls`, `get_http_tls`, `arm_http_tls_usb` |
 | System | `set_log_level`, `get_wifi`, `set_wifi`, `reboot` |
 
 Example:
 
 ```sh
-curl -s http://snmpsim.local/mcp -H 'Content-Type: application/json' -d \
+curl -s http://snmpsim.local:8080/mcp -H 'Content-Type: application/json' -d \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_community","arguments":{"name":"lab","access":"rw"}}}'
 ```
+
+### HTTP(S) simulator
+
+The simulator is off by default. Use `update_config` with `section: "http_sim"` to set `http_enabled` or `https_enabled`. The default simulator ports are HTTP `80` and HTTPS `443`; management is separate on `8080`. Both simulator listeners use the same routes, match exact methods and normalized paths, and reserve every path starting with `/mcp`. `/` is available. Query strings do not affect route matching.
+
+Existing saved port settings are preserved. If MCP is still on `80`, first free port `8080` if needed, set `mcp.port` to `8080`, call `save_config`, and reboot. Then reconnect to MCP on `8080` and set the simulator ports to `80` and `443`.
+
+Call `add_http_route` with a `route` like:
+
+```json
+{"name":"health","method":"GET","path":"/health","status":200,
+ "headers":{"Content-Type":"application/json"},"payload":"<published payload ID>"}
+```
+
+For a body, call `begin_http_payload` with the total byte `size`, then `append_http_payload` with `id`, `offset`, and `base64` for each chunk of up to 4096 raw bytes. Use the returned `offset` for the next call. `finish_http_payload` publishes the file at `/littlefs/http_payloads/<id>`. Set the route's `payload` to that ID and call `save_config` to persist the URL path and its payload reference under `http_sim.routes`. The body itself is never embedded in `config.json`. An upload writes flash immediately; an unsaved route assignment does not survive reboot. `remove_http_payload` rejects files used by live or saved routes. Check `list_http_payloads` for available space; the partition is shared with configuration and the TLS identity.
+
+For HTTPS, use `generate_http_tls` with `unix_time` (current Unix seconds) and, optionally, `hostname`. Trust the returned public certificate in the client and connect using its DNS name. To use a custom identity, disable HTTPS, close any serial monitor, and use the local USB port with the `pyserial` package installed:
+
+```sh
+python3 scripts/provision_http_tls.py http://<device-ip>:8080/mcp /dev/ttyACM0 chain.pem key.pem
+```
+
+Use `--replace` to rotate an existing identity. Private keys never pass through MCP and are not encrypted at rest unless flash encryption is configured. Run the unauthenticated management listener only on a trusted network.
+
+The C3 allows up to 8 routes and the S3 up to 24; both limit HTTPS to one client socket at a time. `get_http_status` reports active ports, counters, flash capacity and heap headroom.
+If upgrading an existing build directory, set `CONFIG_ESP_HTTPS_SERVER_ENABLE=y` and `CONFIG_LWIP_MAX_SOCKETS=24` in the target's generated `sdkconfig` if it retains the old values.
 
 ### Traps
 

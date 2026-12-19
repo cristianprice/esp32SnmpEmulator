@@ -10,6 +10,9 @@
 #include "trap_sender.h"
 #include "net.h"
 #include "events.h"
+#include "http_payload.h"
+#include "http_sim.h"
+#include "http_tls.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -97,7 +100,7 @@ static cJSON *communities(cJSON *root)
     return arr;
 }
 
-static cJSON *find_by_name(cJSON *arr, const char *name, int *idx)
+static cJSON *find_by_name(const cJSON *arr, const char *name, int *idx)
 {
     int i = 0;
     cJSON *o;
@@ -439,7 +442,7 @@ static cJSON *t_get_config(const cJSON *a, char *err, size_t n)
     if (sec && *sec) {
         cJSON *s = cJSON_DetachItemFromObjectCaseSensitive(c, sec);
         cJSON_Delete(c);
-        if (!s) { snprintf(err, n, "no section '%s' (device, agent, mib, display, logging, mcp)", sec); return NULL; }
+        if (!s) { snprintf(err, n, "no section '%s' (device, agent, mib, display, logging, mcp, http_sim)", sec); return NULL; }
         return s;
     }
     return c;
@@ -470,8 +473,93 @@ static cJSON *t_reload_config(const cJSON *a, char *err, size_t n)
 
 static cJSON *t_factory_reset(const cJSON *a, char *err, size_t n)
 {
-    cfg_factory_reset();
-    return msg("built-in defaults loaded into RAM (flash unchanged until save_config)");
+    return cfg_factory_reset(err, n) ? msg("built-in defaults loaded into RAM (flash unchanged until save_config)") : NULL;
+}
+
+/* ---------- tools: HTTP simulator ---------- */
+
+static cJSON *t_list_http_routes(const cJSON *a, char *err, size_t n)
+{
+    cJSON *out = cJSON_CreateObject();
+    cfg_lock();
+    const cJSON *routes = cfg_get("http_sim.routes");
+    cJSON_AddItemToObject(out, "routes", routes ? cJSON_Duplicate(routes, true) : cJSON_CreateArray());
+    cfg_unlock();
+    return out;
+}
+
+static cJSON *t_get_http_route(const cJSON *a, char *err, size_t n)
+{
+    cfg_lock();
+    const cJSON *routes = cfg_get("http_sim.routes");
+    cJSON *route = cJSON_Duplicate(find_by_name(routes, astr(a, "name"), NULL), true);
+    cfg_unlock();
+    if (!route) snprintf(err, n, "HTTP route not found");
+    return route;
+}
+
+typedef enum { HTTP_ROUTE_ADD, HTTP_ROUTE_UPDATE, HTTP_ROUTE_REMOVE } http_edit_t;
+
+static cJSON *edit_http_route(const cJSON *a, http_edit_t action, char *err, size_t n)
+{
+    cfg_lock();
+    cJSON *copy = cJSON_Duplicate(cfg_root(), true);
+    cJSON *out = NULL;
+    if (!copy) {
+        snprintf(err, n, "out of memory");
+        goto done;
+    }
+    cJSON *routes = arr_of(copy, "http_sim", "routes");
+    if (!routes) {
+        snprintf(err, n, "out of memory");
+        goto done;
+    }
+    if (action == HTTP_ROUTE_ADD) {
+        const cJSON *in = cJSON_GetObjectItemCaseSensitive(a, "route");
+        cJSON *new_route = cJSON_IsObject(in) ? cJSON_Duplicate(in, true) : NULL;
+        if (!new_route || !cJSON_AddItemToArray(routes, new_route)) {
+            cJSON_Delete(new_route);
+            snprintf(err, n, "could not add route; a route object is required");
+            goto done;
+        }
+    } else {
+        int index;
+        cJSON *route = find_by_name(routes, astr(a, "name"), &index);
+        if (!route) {
+            snprintf(err, n, "HTTP route not found");
+            goto done;
+        }
+        if (action == HTTP_ROUTE_REMOVE) cJSON_DeleteItemFromArray(routes, index);
+        else {
+            const cJSON *changes = cJSON_GetObjectItemCaseSensitive(a, "changes");
+            if (!cJSON_IsObject(changes)) {
+                snprintf(err, n, "changes must be a JSON merge patch");
+                goto done;
+            }
+            cfg_json_merge(route, changes);
+        }
+    }
+    out = commit(copy, CFG_CH_HTTP, NULL, err, n);
+    copy = NULL;
+done:
+    cJSON_Delete(copy);
+    cfg_unlock();
+    return out;
+}
+
+static cJSON *t_add_http_route(const cJSON *a, char *err, size_t n)
+{
+    return edit_http_route(a, HTTP_ROUTE_ADD, err, n);
+}
+
+static cJSON *t_update_http_route(const cJSON *a, char *err, size_t n)
+{
+    return edit_http_route(a, HTTP_ROUTE_UPDATE, err, n);
+}
+
+static cJSON *t_remove_http_route(const cJSON *a, char *err, size_t n)
+{
+    return edit_http_route(a, HTTP_ROUTE_REMOVE, err, n);
 }
 
 /* ---------- tools: scalars / tables / rows ---------- */
@@ -998,6 +1086,8 @@ static cJSON *t_reboot(const cJSON *a, char *err, size_t n)
 
 #define S_EMPTY "{\"type\":\"object\",\"properties\":{}}"
 #define S_NAME  "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+#define S_ID    "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"
+#define S_REPLACE "{\"type\":\"object\",\"properties\":{\"replace\":{\"type\":\"boolean\"}}}"
 #define S_KIND  "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"all\",\"enterprise\",\"mib2\"],\"description\":\"filter: enterprise objects or MIB-II overrides\"}}}"
 #define S_CHANGES "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"changes\":{\"type\":\"object\",\"description\":\"JSON merge patch applied to the object (null deletes a member, arrays are replaced)\"}},\"required\":[\"name\",\"changes\"]}"
 #define S_MATCH "\"match\":{\"type\":\"object\",\"description\":\"column values identifying exactly one row, e.g. {\\\"portIndex\\\":2}; for raw_index tables {\\\"_index\\\":\\\"2\\\"}\"}"
@@ -1014,12 +1104,39 @@ typedef struct {
 static const tool_t s_tools[] = {
     {"get_status", "Device status: uptime, heap, network, SNMP counters, trap counters, config source and unsaved-changes flag.", S_EMPTY, t_get_status, false},
     {"get_config", "Return the RAM configuration (or one section). v3 passwords are masked as ********.",
-     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\"]}}}", t_get_config, false},
+     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\",\"http_sim\"]}}}", t_get_config, false},
     {"update_config", "Apply an RFC 7396 JSON merge patch to the config (whole config or one section). Validated before it is applied; RAM only until save_config. Masked passwords (********) keep their current value.",
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true},
     {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true},
     {"reload_config", "Discard unsaved RAM changes and reload the config from flash.", S_EMPTY, t_reload_config, true},
     {"factory_reset", "Load the built-in default config into RAM (flash is unchanged until save_config).", S_EMPTY, t_factory_reset, true},
+
+    {"get_http_status", "HTTP/HTTPS listener ports (0 when off), route and request counters, available flash and heap.", S_EMPTY, http_sim_status, false},
+    {"list_http_routes", "List simulated HTTP(S) route metadata, including flash payload IDs.", S_EMPTY, t_list_http_routes, false},
+    {"get_http_route", "Get the simulator route with the given name.", S_NAME, t_get_http_route, false},
+    {"add_http_route", "Add an HTTP(S) route with name, method, path, optional status, headers and published payload ID. RAM only until save_config.",
+     "{\"type\":\"object\",\"properties\":{\"route\":{\"type\":\"object\",\"properties\":{"
+     "\"name\":{\"type\":\"string\"},\"method\":{\"type\":\"string\",\"enum\":[\"GET\",\"HEAD\",\"POST\",\"PUT\",\"PATCH\",\"DELETE\",\"OPTIONS\"]},"
+     "\"path\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"headers\":{\"type\":\"object\"},\"payload\":{\"type\":\"string\"}},"
+     "\"required\":[\"name\",\"method\",\"path\"]}},\"required\":[\"route\"]}", t_add_http_route, true},
+    {"update_http_route", "Merge changes into a named route. RAM only until save_config.", S_CHANGES, t_update_http_route, true},
+    {"remove_http_route", "Remove a named route, not its payload file. RAM only until save_config.", S_NAME, t_remove_http_route, true},
+    {"begin_http_payload", "Begin a LittleFS response upload and return its ID. Only one upload at a time.",
+     "{\"type\":\"object\",\"properties\":{\"size\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"size\"]}", http_payload_begin, true},
+    {"append_http_payload", "Write up to 4096 base64-encoded bytes at the returned offset.",
+     "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},"
+     "\"base64\":{\"type\":\"string\"}},\"required\":[\"id\",\"offset\",\"base64\"]}", http_payload_append, true},
+    {"finish_http_payload", "Publish the complete upload. Its ID can now be assigned to a route.", S_ID, http_payload_finish, true},
+    {"abort_http_payload", "Discard the active unfinished upload.", S_ID, http_payload_abort, true},
+    {"list_http_payloads", "List published LittleFS payload IDs, sizes and remaining payload capacity.", S_EMPTY, http_payload_list, false},
+    {"remove_http_payload", "Delete a payload not used by a live or saved route.", S_ID, http_payload_remove, true},
+    {"get_http_tls", "Read the HTTPS identity fingerprint, expiry and optional public certificate (never the private key).",
+     "{\"type\":\"object\",\"properties\":{\"include_pem\":{\"type\":\"boolean\"}}}", http_tls_get, false},
+    {"generate_http_tls", "Generate and save a self-signed ECDSA identity while HTTPS is disabled; supply Unix time if the device clock is unset.",
+     "{\"type\":\"object\",\"properties\":{\"hostname\":{\"type\":\"string\"},\"unix_time\":{\"type\":\"integer\"},"
+     "\"replace\":{\"type\":\"boolean\"}}}", http_tls_generate, true},
+    {"arm_http_tls_usb", "Accept a certificate and private key via local USB for 60 seconds; HTTPS must be disabled.",
+     S_REPLACE, http_tls_arm_usb, true},
 
     {"list_scalars", "List configured scalars (enterprise objects and MIB-II overrides) with their current values.", S_KIND, t_list_scalars, false},
     {"add_scalar", "Add a scalar. OID without the trailing .0, under the enterprise OID (or MIB-II to override a live object). Types: " S_TYPES ". access ro|rw (rw = SNMP-writable; MIB-II overrides are always ro).",
@@ -1089,16 +1206,16 @@ static const tool_t s_tools[] = {
 };
 #define TOOLS_N (sizeof(s_tools) / sizeof(s_tools[0]))
 
+void mcp_tools_init(void)
+{
+    cfg_lock();
+    cfg_add_listener(log_apply);
+    log_apply(CFG_CH_LOG);
+    cfg_unlock();
+}
+
 cJSON *mcp_tools_list(void)
 {
-    static bool init;
-    if (!init) {
-        init = true;
-        cfg_add_listener(log_apply);
-        cfg_lock();
-        log_apply(CFG_CH_LOG);
-        cfg_unlock();
-    }
     cJSON *arr = cJSON_CreateArray();
     for (size_t i = 0; i < TOOLS_N; i++) {
         cJSON *t = cJSON_CreateObject();
@@ -1138,8 +1255,12 @@ cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
         cJSON_AddStringToObject(r, "error", err);
         ESP_LOGW(TAG, "tool %s failed (%d ms): %s", name ? name : "?", ms, err);
     } else {
-        ESP_LOGI(TAG, "tool %s ok (%d ms)", name, ms);
-        if (t->mutating && strcmp(name, "send_trap")) events_post(EV_MCP, "MCP %s", name);
+        if (t->fn == http_payload_append) {
+            ESP_LOGD(TAG, "tool %s ok (%d ms)", name, ms);
+        } else {
+            ESP_LOGI(TAG, "tool %s ok (%d ms)", name, ms);
+            if (t->mutating && strcmp(name, "send_trap")) events_post(EV_MCP, "MCP %s", name);
+        }
     }
     return r;
 }

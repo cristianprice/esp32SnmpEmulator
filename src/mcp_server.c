@@ -4,9 +4,11 @@
 #include "mcp_tools.h"
 #include "config_store.h"
 #include "events.h"
+#include "http_payload.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "mdns.h"
 
 static const char *TAG = "mcp";
 
@@ -16,8 +18,9 @@ static const char *TAG = "mcp";
 static const char *const s_protocols[] = {"2025-06-18", "2025-03-26", "2024-11-05"};
 
 static const char *INSTRUCTIONS =
-    "This device is an SNMP v1/v2c/v3 agent simulator (ESP32-C3). "
-    "All edits change RAM only; call save_config to persist them to flash. "
+    "This device simulates SNMP v1/v2c/v3 and configurable HTTP(S) routes. "
+    "Config edits change RAM only; call save_config to persist them to flash. "
+    "Explicit HTTP payload uploads and HTTPS identity provisioning use flash independently. "
     "Enterprise scalars/tables live under the configured enterprise OID; MIB-II (1.3.6.1.2.1) shows live data "
     "unless an object is overridden - set_value on a MIB-II object or override_mib2 copies it into the config, "
     "restore_mib2 returns it to live data. Overrides are read-only over SNMP. "
@@ -25,6 +28,9 @@ static const char *INSTRUCTIONS =
     "Use walk/get_value to verify what an SNMP manager sees.";
 
 static char s_session[33];
+static int s_port;
+
+int mcp_server_port(void) { return s_port; }
 
 static cJSON *rpc_error(const cJSON *id, int code, const char *message)
 {
@@ -141,7 +147,8 @@ static esp_err_t mcp_post(httpd_req_t *req)
         httpd_resp_set_status(req, "413 Payload Too Large");
         return httpd_resp_send(req, NULL, 0);
     }
-    char *buf = malloc(req->content_len + 1);
+    char *buf = req->content_len >= HTTP_PAYLOAD_CHUNK ?
+                http_buffer_alloc(req->content_len + 1) : malloc(req->content_len + 1);
     if (!buf) return httpd_resp_send_500(req);
     size_t got = 0;
     while (got < req->content_len) {
@@ -209,8 +216,9 @@ static esp_err_t root_get(httpd_req_t *req)
 
 void mcp_server_start(void)
 {
+    mcp_tools_init();
     cfg_lock();
-    int port = cfg_int("mcp.port", 80);
+    int port = cfg_int("mcp.port", MCP_DEFAULT_PORT);
     cfg_unlock();
 
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
@@ -226,6 +234,9 @@ void mcp_server_start(void)
         events_post(EV_INFO, "MCP START FAIL");
         return;
     }
+    cfg_lock();
+    s_port = port;
+    cfg_unlock();
     static const httpd_uri_t uris[] = {
         {.uri = "/mcp", .method = HTTP_POST, .handler = mcp_post},
         {.uri = "/mcp", .method = HTTP_GET, .handler = mcp_get},
@@ -233,6 +244,6 @@ void mcp_server_start(void)
         {.uri = "/", .method = HTTP_GET, .handler = root_get},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(h, &uris[i]);
-    cJSON_Delete(mcp_tools_list());   /* registers the logging listener and validates schemas */
+    mdns_service_add(NULL, "_mcp", "_tcp", port, NULL, 0);
     ESP_LOGI(TAG, "MCP server on http://<ip>:%d/mcp", port);
 }

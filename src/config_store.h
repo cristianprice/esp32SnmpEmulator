@@ -17,7 +17,8 @@ enum {
     CFG_CH_LOG     = 1 << 5,
     CFG_CH_MCP     = 1 << 6,
     CFG_CH_VALUES  = 1 << 7,   /* only instance values changed (no structural change) */
-    CFG_CH_ALL     = 0x7F,
+    CFG_CH_HTTP    = 1 << 8,
+    CFG_CH_ALL     = 0x17F,
 };
 
 typedef void (*cfg_listener_t)(unsigned changes);
@@ -44,7 +45,8 @@ void        cfg_json_merge(cJSON *target, const cJSON *patch);
 
 esp_err_t   cfg_save(char *err, size_t n);      /* the only writer of config.json */
 bool        cfg_reload(char *err, size_t n);    /* discard RAM changes, re-read file */
-void        cfg_factory_reset(void);            /* embedded defaults into RAM (not saved) */
+bool        cfg_factory_reset(char *err, size_t n); /* embedded defaults into RAM (not saved) */
+bool        cfg_payload_can_remove(const char *id, char *err, size_t n); /* lock held */
 
 /* helpers (lock held) */
 const cJSON *cfg_get(const char *path);         /* "agent.communities.read" */
