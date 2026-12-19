@@ -2,7 +2,7 @@
 
 Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (1.14" LCD) that acts as a configurable **SNMP agent / simulator** (v1, v2c, v3). It sends traps and informs on request, and includes an embedded **MCP server** so an LLM can configure the device over the network.
 
-> **Status:** SNMP agent, MIB-II overrides, WiFi/hotspot, trap sender, MCP server and display UI all work on both boards.
+> **Implemented on both build targets:** SNMP v1/v2c/v3, editable MIB-II overrides, on-demand traps and informs, MCP configuration, Wi-Fi with hotspot fallback, and an on-device status UI.
 
 ## Features
 
@@ -15,7 +15,7 @@ Firmware for an **ESP32-C3 0.42" OLED board** or a **Waveshare ESP32-S3-GEEK** (
   - Any number of v1/v2c **communities** (up to 16), each `ro` or `rw`, and up to 8 **v3 users** with per-user `ro`/`rw` access. Both can be created and deleted through MCP.
 - **Traps / informs** (v1, v2c, v3) are sent **only** when the LLM calls the `send_trap` MCP tool. The receivers are given in each call, and nothing is sent automatically.
 - **MCP server** (JSON-RPC over HTTP, `POST /mcp`, no authentication). It provides tools to inspect and edit config, scalars, tables, rows, values, MIB-II overrides, communities and v3 users, plus walk, send traps, WiFi and reboot (see [MCP tools](#mcp-tools)).
-- **Networking:** connects to the saved WiFi network. If no network is saved or the connection fails, it falls back to an open hotspot `snmpsim-XXXX` at `192.168.4.1`.
+- **Networking:** connects to the saved Wi-Fi network and advertises SNMP and MCP via mDNS. If no network is saved or the connection fails, it falls back to an open hotspot `snmpsim-XXXX` at `192.168.4.1`. It retries the saved network in the background when no hotspot clients are connected.
 - **Display** (OLED or LCD) shows the mode (WIFI / HOTSPOT), SSID and IP, plus short messages for network and agent events.
 - **Logging** goes to USB serial and the display only. Logs are never written to flash.
 
@@ -33,7 +33,7 @@ Two boards are supported from the same sources. Pins and defaults are in `includ
 | Partitions | `partitions.csv` (2 MB app, ~2 MB LittleFS) | `partitions_16mb.csv` (4 MB app, 4 MB LittleFS) |
 | USB | native USB-Serial-JTAG (`/dev/ttyACM0`) | native USB-Serial-JTAG (`/dev/ttyACM0`) |
 
-On the GEEK, the UI uses the same 1-bit layout as the OLED. An 80×45 framebuffer is scaled 3× to fill the LCD, drawn white on dark blue.
+On the GEEK, the ST7789 driver scales the shared 80×45 UI framebuffer 3× to fill the 240×135 LCD, drawn white on dark blue. It retains the same status pages, event toasts and BOOT button controls as the C3; only the C3 has a trap activity LED.
 
 ### Display, button and LED
 
