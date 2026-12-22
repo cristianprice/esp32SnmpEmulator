@@ -48,17 +48,18 @@ static int int_of(const cJSON *o, const char *k, int def)
     return cJSON_IsNumber(j) ? j->valueint : def;
 }
 
-/* dotted-quad literal: needs no lookup */
+/* dotted-quad literal (each octet 0..255): needs no lookup */
 static bool ipv4_literal(const char *h)
 {
-    int dots = 0, digits = 0;
+    int dots = 0, digits = 0, value = 0;
     for (; *h; h++) {
         if (*h == '.') {
             if (!digits) return false;
             dots++;
-            digits = 0;
+            digits = value = 0;
         } else if (*h >= '0' && *h <= '9') {
-            if (++digits > 3) return false;
+            value = value * 10 + (*h - '0');
+            if (++digits > 3 || value > 255) return false;
         } else {
             return false;
         }

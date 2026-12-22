@@ -158,6 +158,10 @@ static void test_trap_budget(void)
     CHECK(budget("{\"receivers\":[{\"host\":\"nms.example.com\"}]}") == TRAP_DNS_MS + TRAP_PACE_MS);
     CHECK(budget("{\"receivers\":[{\"host\":\"1.2.3\"}]}") == TRAP_DNS_MS + TRAP_PACE_MS);
     CHECK(budget("{\"receivers\":[{\"host\":\"1.2.3.4444\"}]}") == TRAP_DNS_MS + TRAP_PACE_MS);
+    /* octets above 255 are not literals: inet_aton rejects them and getaddrinfo runs */
+    CHECK(budget("{\"receivers\":[{\"host\":\"999.1.1.1\"}]}") == TRAP_DNS_MS + TRAP_PACE_MS);
+    CHECK(budget("{\"receivers\":[{\"host\":\"1.1.1.256\"}]}") == TRAP_DNS_MS + TRAP_PACE_MS);
+    CHECK(budget("{\"receivers\":[{\"host\":\"255.255.255.255\"}]}") == TRAP_PACE_MS);
     CHECK(budget("{\"receivers\":[{\"host\":\"a.local\"},{\"host\":\"b.LOCAL\"}]}") == 2 * (TRAP_MDNS_MS + TRAP_PACE_MS));
     /* three DNS names already exceed the budget */
     CHECK(budget("{\"receivers\":[{\"host\":\"a.b\"},{\"host\":\"c.d\"},{\"host\":\"e.f\"}]}") > MCP_TOOL_BUDGET_MS);
