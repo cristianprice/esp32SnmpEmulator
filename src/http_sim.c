@@ -20,6 +20,7 @@
 #include "http_sim_path.h"
 #include "http_tls.h"
 #include "mcp_server.h"
+#include "socket_budget.h"
 
 #define TAG "http_sim"
 #define HTTP_SIM_DEFAULT_HTTP_PORT 80
@@ -32,11 +33,10 @@
 #define RETIRE_DEPTH 6
 #ifdef CONFIG_SPIRAM
 #define ROUTE_LIMIT 24
-#define HTTP_CLIENTS 2
 #else
 #define ROUTE_LIMIT 8
-#define HTTP_CLIENTS 1
 #endif
+#define HTTP_CLIENTS SOCK_HTTP_SIM_CLIENTS     /* counted in socket_budget.h */
 
 static const struct {
     const char *name;
@@ -407,7 +407,7 @@ static void configure_server(httpd_config_t *c, int port, bool tls)
     c->server_port = port;
     c->ctrl_port = s_ctrl_port++;
     if (s_ctrl_port == 33000) s_ctrl_port = 32900;
-    c->max_open_sockets = tls ? 1 : HTTP_CLIENTS;
+    c->max_open_sockets = tls ? SOCK_HTTPS_SIM_CLIENTS : HTTP_CLIENTS;
     c->max_uri_handlers = 1;
     c->uri_match_fn = httpd_uri_match_wildcard;
     c->lru_purge_enable = true;

@@ -9,6 +9,9 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # Tasks
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000
+# The default event loop task (sys_evt) runs the netif, Wi-Fi, mDNS and net.c handlers; at the
+# 2304 B default SimStation had ~340 B left with the same set. get_status.tasks shows the mark.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
 
 # HTTP server (MCP endpoint) - JSON-RPC bodies and headers can be large
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
@@ -17,7 +20,8 @@ CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 
 # Networking: each HTTP server instance uses three sockets before clients connect.
 # Reserve slots for SNMP/traps and for staging a listener during a port change.
-CONFIG_LWIP_MAX_SOCKETS=24
+# src/socket_budget.h counts the worst case (25 on the C3) and checks it at compile time.
+CONFIG_LWIP_MAX_SOCKETS=26
 CONFIG_LWIP_LOCAL_HOSTNAME="snmpsim"
 
 # LittleFS

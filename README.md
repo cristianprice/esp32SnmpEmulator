@@ -69,6 +69,12 @@ On a new board, run `uploadfs` once: without a formatted LittleFS partition the 
 
 The default config (`data/config.json`) is also compiled into the firmware. The device uses it when `/littlefs/config.json` is missing or invalid.
 
+After changing `sdkconfig.defaults*`, delete the generated `sdkconfig.<env>` file (for example `rm sdkconfig.esp32c3`) before building. PlatformIO keeps an existing `sdkconfig.<env>` and silently ignores the new defaults.
+
+The firmware version (`get_status.firmware`, MCP `serverInfo.version`) is `git describe --always --tags --dirty`, refreshed before every build by `tools/fw_version.py`.
+
+Host tests for the request limits and the JSON depth check run on Linux with ASan/UBSan: `make -C test/host`. On-device checks for later are in `test/device/`.
+
 ## Configuration
 
 All configuration lives in a single JSON document in RAM.
@@ -171,6 +177,12 @@ curl -s http://snmpsim.local:8080/mcp -H 'Content-Type: application/json' -d \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_community","arguments":{"name":"lab","access":"rw"}}}'
 ```
 
+Request limits (MCP runs on a single server task):
+
+- A body is at most 16 KB, nested at most 16 levels, and must arrive within 30 s plus 1 s per 2 KB. A response must be read within the same kind of deadline. Otherwise the connection is closed.
+- A JSON-RPC batch holds at most 20 messages. Only one flash-writing tool (`save_config`, `set_wifi`, `generate_http_tls`, `finish_http_payload`, `remove_http_payload`) runs per request; send another in a separate request. `save_config` without unsaved changes does not rewrite the file.
+- `set_wifi` waits at most 15 s (`wait_s`), and `send_trap` refuses calls that could take more than 20 s (see Traps).
+
 ### HTTP(S) simulator
 
 The simulator is off by default. Use `update_config` with `section: "http_sim"` to set `http_enabled` or `https_enabled`. The default simulator ports are HTTP `80` and HTTPS `443`; management is separate on `8080`. Both simulator listeners use the same routes, match exact methods and normalized paths, and reserve every path starting with `/mcp`. `/` is available. Query strings do not affect route matching.
@@ -195,7 +207,7 @@ python3 scripts/provision_http_tls.py http://<device-ip>:8080/mcp /dev/ttyACM0 c
 Use `--replace` to rotate an existing identity. Private keys never pass through MCP and are not encrypted at rest unless flash encryption is configured. Run the unauthenticated management listener only on a trusted network.
 
 The C3 allows up to 8 routes and the S3 up to 24; both limit HTTPS to one client socket at a time. `get_http_status` reports active ports, counters, flash capacity and heap headroom.
-If upgrading an existing build directory, set `CONFIG_ESP_HTTPS_SERVER_ENABLE=y` and `CONFIG_LWIP_MAX_SOCKETS=24` in the target's generated `sdkconfig` if it retains the old values.
+If upgrading an existing build directory, delete the generated `sdkconfig.<env>` so the current defaults (HTTPS server, socket budget) apply.
 
 ### Traps
 
@@ -211,6 +223,7 @@ If upgrading an existing build directory, set `CONFIG_ESP_HTTPS_SERVER_ENABLE=y`
 - v3 traps use the agent's engine ID, so the receiver needs `createUser -e 0x<engine id> ...`. v3 informs discover the receiver's engine ID.
 - Each receiver gets a result: `sent`, `acked`, `timeout` or `error`.
 - Limits: up to 50 receivers and 30 extra varbinds per call. Sending is paced to 10 messages/s.
+- A call is refused when its worst case exceeds 20 s: every inform waits `timeout_ms` (default 1500) up to `retries + 1` times (default 2 retries), a v3 inform also discovers the engine first, and each host name costs a lookup (about 2 s for `.local`, up to about 10 s for DNS). Use IP addresses, fewer receivers or retries, or a smaller `timeout_ms` for large fan-outs.
 
 ## Project layout
 

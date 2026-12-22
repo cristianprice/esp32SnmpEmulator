@@ -29,7 +29,7 @@ idf_component_register(SRCS ${app_sources} ${lwip_snmp_sources}
                        INCLUDE_DIRS "." "${CMAKE_SOURCE_DIR}/include"
                        PRIV_INCLUDE_DIRS "${LWIP_SNMP_DIR}"
                        REQUIRES lwip mbedtls esp_netif esp_wifi esp_event nvs_flash esp_http_server esp_https_server
-                                esp_driver_usb_serial_jtag json esp_timer driver esp_lcd espressif__mdns
+                                esp_driver_usb_serial_jtag json esp_timer esp_app_format driver esp_lcd espressif__mdns
                        EMBED_TXTFILES "${CMAKE_SOURCE_DIR}/data/config.json")
 
 # SNMP options for lwIP's agent (only this component includes the SNMP app headers)
