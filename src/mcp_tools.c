@@ -1124,6 +1124,7 @@ typedef struct {
     tool_fn fn;
     bool mutating;
     bool flash;      /* writes flash: at most one such call per HTTP request (M3) */
+    bool cfg_tx;     /* copy -> edit -> commit of the config tree, run under cfg_lock (L3) */
 } tool_t;
 
 static const tool_t s_tools[] = {
@@ -1131,7 +1132,7 @@ static const tool_t s_tools[] = {
     {"get_config", "Return the RAM configuration (or one section). v3 passwords are masked as ********.",
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\",\"http_sim\"]}}}", t_get_config, false},
     {"update_config", "Apply an RFC 7396 JSON merge patch to the config (whole config or one section). Validated before it is applied; RAM only until save_config. Masked passwords (********) keep their current value.",
-     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true},
+     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true, false, true},
     {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true, true},
     {"reload_config", "Discard unsaved RAM changes and reload the config from flash.", S_EMPTY, t_reload_config, true},
     {"factory_reset", "Load the built-in default config into RAM (flash is unchanged until save_config).", S_EMPTY, t_factory_reset, true},
@@ -1165,22 +1166,22 @@ static const tool_t s_tools[] = {
 
     {"list_scalars", "List configured scalars (enterprise objects and MIB-II overrides) with their current values.", S_KIND, t_list_scalars, false},
     {"add_scalar", "Add a scalar. OID without the trailing .0, under the enterprise OID (or MIB-II to override a live object). Types: " S_TYPES ". access ro|rw (rw = SNMP-writable; MIB-II overrides are always ro).",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]},\"value\":{}},\"required\":[\"name\",\"oid\",\"type\",\"value\"]}", t_add_scalar, true},
-    {"update_scalar", "Change a scalar definition (merge patch on the scalar object). To change only the value prefer set_value.", S_CHANGES, t_update_scalar, true},
-    {"remove_scalar", "Remove a scalar.", S_NAME, t_remove_scalar, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]},\"value\":{}},\"required\":[\"name\",\"oid\",\"type\",\"value\"]}", t_add_scalar, true, false, true},
+    {"update_scalar", "Change a scalar definition (merge patch on the scalar object). To change only the value prefer set_value.", S_CHANGES, t_update_scalar, true, false, true},
+    {"remove_scalar", "Remove a scalar.", S_NAME, t_remove_scalar, true, false, true},
 
     {"list_tables", "List configured tables (name, oid, index, columns, row count).", S_KIND, t_list_tables, false},
     {"get_table", "Full definition and rows (current values) of a configured table.", S_NAME, t_get_table, false},
     {"add_table", "Add a conceptual table: {name, oid (table OID; entry is oid.1), columns:[{id,name,type,access:na|ro|rw}], index:[column names] or raw_index:true (rows carry \"_index\":\"<dotted suffix>\"), rows:[{column:value}]}. Index columns use access na.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"object\"}},\"required\":[\"table\"]}", t_add_table, true},
-    {"update_table", "Change a table definition (merge patch; arrays like columns/rows are replaced as a whole).", S_CHANGES, t_update_table, true},
-    {"remove_table", "Remove a table (removing a MIB-II override restores the live table).", S_NAME, t_remove_table, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"object\"}},\"required\":[\"table\"]}", t_add_table, true, false, true},
+    {"update_table", "Change a table definition (merge patch; arrays like columns/rows are replaced as a whole).", S_CHANGES, t_update_table, true, false, true},
+    {"remove_table", "Remove a table (removing a MIB-II override restores the live table).", S_NAME, t_remove_table, true, false, true},
     {"add_row", "Append a row {column: value} to a table (index columns or _index required).",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"},\"row\":{\"type\":\"object\"}},\"required\":[\"table\",\"row\"]}", t_add_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"},\"row\":{\"type\":\"object\"}},\"required\":[\"table\",\"row\"]}", t_add_row, true, false, true},
     {"update_row", "Merge new column values into the row selected by match.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH ",\"values\":{\"type\":\"object\"}},\"required\":[\"table\",\"match\",\"values\"]}", t_update_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH ",\"values\":{\"type\":\"object\"}},\"required\":[\"table\",\"match\",\"values\"]}", t_update_row, true, false, true},
     {"remove_row", "Remove the row selected by match.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH "},\"required\":[\"table\",\"match\"]}", t_remove_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH "},\"required\":[\"table\",\"match\"]}", t_remove_row, true, false, true},
 
     {"get_value", "Read any instance as a manager would see it. ref: scalar name, table.column[index] (e.g. portTable.portDescr[2], ifTable.ifDescr[1]) or dotted instance OID.",
      "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"}},\"required\":[\"ref\"]}", t_get_value, false},
@@ -1193,7 +1194,7 @@ static const tool_t s_tools[] = {
     {"override_mib2", "Copy a live MIB-II scalar or table (e.g. ifTable, ipAddrTable, sysServices, or its OID) into the config so it can be edited with set_value/add_row/update_row/remove_row.",
      "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\"}},\"required\":[\"object\"]}", t_override_mib2, true},
     {"restore_mib2", "Remove a MIB-II override so the live lwIP data is served again.",
-     "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\",\"description\":\"name or OID of the override\"}},\"required\":[\"object\"]}", t_restore_mib2, true},
+     "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\",\"description\":\"name or OID of the override\"}},\"required\":[\"object\"]}", t_restore_mib2, true, false, true},
 
     {"send_trap", "Send an SNMP trap/inform NOW to the given receivers (the device never sends traps on its own). v2c/v3 include sysUpTime.0 and snmpTrapOID.0 automatically; v1 fields are derived per RFC 3584. Varbinds: {ref} reads the current value, {ref|oid, type?, value} sends a literal. v3: user = configured agent user, or give auth/auth_pass/priv/priv_pass inline. Max 50 receivers per call, paced at 10/s. The call is refused when its worst case (every inform timing out on every retry, plus host-name lookups) exceeds 20 s.",
      "{\"type\":\"object\",\"properties\":{"
@@ -1214,14 +1215,14 @@ static const tool_t s_tools[] = {
 
     {"list_communities", "List SNMP v1/v2c communities with their access (ro: GET/GETNEXT/GETBULK, rw: also SET).", S_EMPTY, t_list_communities, false},
     {"add_community", "Create a v1/v2c community. Takes effect immediately (RAM); call save_config to persist.",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"1..32 printable chars\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"],\"default\":\"ro\"}},\"required\":[\"name\"]}", t_add_community, true},
-    {"update_community", "Change a community (merge patch, e.g. {\"access\":\"rw\"} or {\"name\":\"newname\"}).", S_CHANGES, t_update_community, true},
-    {"remove_community", "Delete a v1/v2c community.", S_NAME, t_remove_community, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"1..32 printable chars\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"],\"default\":\"ro\"}},\"required\":[\"name\"]}", t_add_community, true, false, true},
+    {"update_community", "Change a community (merge patch, e.g. {\"access\":\"rw\"} or {\"name\":\"newname\"}).", S_CHANGES, t_update_community, true, false, true},
+    {"remove_community", "Delete a v1/v2c community.", S_NAME, t_remove_community, true, false, true},
     {"list_v3_users", "List SNMPv3 USM users (passwords masked).", S_EMPTY, t_list_v3_users, false},
     {"add_v3_user", "Create an SNMPv3 user (takes effect immediately; call save_config to persist). auth md5|sha|none, priv des|aes128|none, passwords >= 8 chars, access ro|rw.",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"auth\":{\"type\":\"string\"},\"auth_pass\":{\"type\":\"string\"},\"priv\":{\"type\":\"string\"},\"priv_pass\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]}},\"required\":[\"name\"]}", t_add_v3_user, true},
-    {"update_v3_user", "Change an SNMPv3 user (merge patch).", S_CHANGES, t_update_v3_user, true},
-    {"remove_v3_user", "Delete an SNMPv3 user.", S_NAME, t_remove_v3_user, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"auth\":{\"type\":\"string\"},\"auth_pass\":{\"type\":\"string\"},\"priv\":{\"type\":\"string\"},\"priv_pass\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]}},\"required\":[\"name\"]}", t_add_v3_user, true, false, true},
+    {"update_v3_user", "Change an SNMPv3 user (merge patch).", S_CHANGES, t_update_v3_user, true, false, true},
+    {"remove_v3_user", "Delete an SNMPv3 user.", S_NAME, t_remove_v3_user, true, false, true},
     {"get_v3_engine", "The agent's SNMPv3 engine ID, boots and time.", S_EMPTY, t_get_v3_engine, false},
 
     {"get_wifi", "WiFi state: mode (STA/hotspot), SSID, IP, RSSI, hostname.", S_EMPTY, t_get_wifi, false},
@@ -1279,7 +1280,13 @@ cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
     else if (t->flash && s_flash_calls++ > 0)
         snprintf(err, sizeof(err), "%s writes flash and another flash-writing tool already ran in this request "
                  "(save_config, set_wifi, generate_http_tls, finish/remove_http_payload); send it in a separate request", name);
-    else r = t->fn(args, err, sizeof(err));
+    else if (t->cfg_tx) {
+        /* Hold the (recursive) config lock from the copy to the commit, so an SNMP SET that
+         * lands in between is not silently reverted by the edited copy (L3). */
+        cfg_lock();
+        r = t->fn(args, err, sizeof(err));
+        cfg_unlock();
+    } else r = t->fn(args, err, sizeof(err));
     int ms = (int)((esp_timer_get_time() - t0) / 1000);
     *is_error = (r == NULL);
     if (!r) {
