@@ -60,8 +60,10 @@
   - Socket timeouts are retried only until `now + 30 s + 1 s per 2 KB`, which is 38 s for the 16 KB maximum. The deadline is checked before every receive, so trickling bytes does not extend it.
   - On deadline the handler returns `ESP_FAIL`, and httpd closes the socket.
   - Worst-case hold: deadline plus one 10 s `recv_wait_timeout`.
+  - Any other receive error or a closed peer ends the loop at once. The timeout sentinel is `-1000`, distinct from `HTTPD_SOCK_ERR_FAIL` (-1). The first version used -1 and would have spun until the deadline on a reset socket; that was fixed in a follow-up commit.
 - **Test:** `test/host/test_mcp_limits.c` with a simulated clock and socket:
   - A silent peer and a peer sending 1 byte per 9 s are cut off within deadline + one timeout.
+  - A reset peer (-1) ends the loop after one call.
   - Normal, empty and closed bodies behave.
 - **Device check:** `test/device/h3_l7_slow_client.py`. A `get_status` sent during a silent 16000-byte body must answer within about 53 s, and the silent socket must be closed.
 
@@ -70,8 +72,11 @@
 - **Where:** `src/mcp_server.c:149-173`. `send_json` installs a session send override (`deadline_send`) with a deadline of 30 s + 1 s per 2 KB of the response.
   - Once the deadline has passed, send fails, and httpd closes the connection.
   - The deadline is reset to "none" after each response, so httpd's own error replies are unchanged.
-- **Test:** build only; the override API is IDF's (`httpd_sess_set_send_override`).
-- **Device check:** `test/device/h3_l7_slow_client.py`, L7 part: a reader with `SO_RCVBUF` 256 reading 1 B/s. A `get_status` must be answered after the deadline.
+- **Test:** build only. There is **no host test** for this one: the override API is IDF's (`httpd_sess_set_send_override`).
+- **Device check:** `test/device/h3_l7_slow_client.py`, L7 part.
+  - The client requests `walk` with max 200, a reply of about 32 KB, larger than lwIP's 5760-byte TCP send buffer. A small reply would complete without the fix.
+  - It reads with `SO_RCVBUF` 256 at 1 B/s.
+  - A `get_status` must be answered after the deadline, and the device must cut the reader off before the full `Content-Length`.
 
 ### M1: long work in the MCP task (lesson 4)
 
@@ -84,7 +89,7 @@
     - 100 ms pacing per datagram;
     - 1 s of key localization per v3 receiver;
     - 2 s per `.local` name;
-    - 10 s per DNS name.
+    - 10 s per DNS name. Only a dotted quad with every octet 0–255 counts as an IP literal; `999.1.1.1` goes to `getaddrinfo`, so it is charged as a DNS name.
   - lwIP's real DNS worst case is 7 s per configured server, so with two dead servers one name can take 14 s. The estimate is a deliberate compromise, so that a single DNS name is still usable.
   - The README example (a v2c trap plus a v3 inform to `nms.local`) is about 14 s and runs.
   - `src/mcp_tools.c:1086`: `set_wifi` `wait_s` is capped at 15 s (schema maximum 15, was 60).
@@ -156,7 +161,7 @@
   - `CONFIG_LWIP_MAX_SOCKETS` is now 26 (C3) and 28 (S3), and a `_Static_assert` keeps the table in step.
   - `mcp_server.c` and `http_sim.c` take `max_open_sockets` from the header.
   - mDNS, DNS and DHCP use raw PCBs.
-  - UDP PCBs: SNMP 1, trap 1, 5 httpd control sockets plus transient senders, mDNS, DNS, DHCP client and server, for about 12 of the 16 default.
+  - UDP PCBs: `CONFIG_LWIP_MAX_UDP_PCBS` is 16 (checked in the generated sdkconfig). The users are SNMP 1, trap 1, the 5 httpd control sockets plus transient senders, mDNS, DNS, and the DHCP client and server. That is about 12 in steady state; this count is an estimate, not a measurement.
 - **Device check:** change both simulator ports at once while MCP has 4 clients, and confirm there is no "could not start" error.
 
 ### L11 / L12 / L13: build hygiene (lessons 22–24)
@@ -166,7 +171,8 @@
   - It touches `CMakeLists.txt` on change, which forces a reconfigure. Expect a full rebuild after every commit.
   - The root `CMakeLists.txt` sets `PROJECT_VER` from that file.
   - `serverInfo.version` and `get_status.firmware` use `esp_app_get_description()->version`.
-  - Verified: the C3 image contained `47b201c-dirty` while uncommitted edits existed.
+  - `-dirty` is appended only for tracked changes other than `dependencies.lock`, which every build rewrites with its target. Without that exclusion, a clean commit built after an S3 env was labelled `-dirty`; that was fixed in a follow-up commit.
+  - Verified: the C3 image contained `47b201c-dirty` while uncommitted edits existed. All three final images carry the clean hash (see below).
 - **L12:** checked and does not apply. After editing `data/config.json`, an incremental `pio run -e esp32c3` regenerated `config.json.S` and its object (13:53 → 14:00).
 - **L13:** the README now says to delete `sdkconfig.<env>` after changing `sdkconfig.defaults*`, and the old hand-edit advice is gone. All builds on this branch ran from regenerated `sdkconfig.<env>` files.
 
@@ -210,21 +216,24 @@
 
 ## Static RAM (esp_idf_size; base = `111f0d3`, both builds from freshly generated `sdkconfig.<env>`)
 
-| env | DRAM/DIRAM used, base → branch | delta | left for heap | .bss | .data | IRAM text |
+| env | DRAM/DIRAM used, base → branch | delta | left for heap | .bss | .data | IRAM .text |
 |---|---|---|---|---|---|---|
 | esp32c3 | 132,654 → 133,168 | **+514 B** | 188,642 → 188,128 | +128 | +16 | +370 |
-| esp32s3geek | 143,863 → 144,471 | +608 B | 197,897 → 197,289 | +240 | 0 | |
-| esp32s3pocket | 148,215 → 148,823 | +608 B | 193,545 → 192,937 | +240 | 0 | |
+| esp32s3geek | 143,863 → 144,471 | +608 B | 197,897 → 197,289 | +240 | 0 | +368 |
+| esp32s3pocket | 148,215 → 148,823 | +608 B | 193,545 → 192,937 | +240 | 0 | +368 |
+
+**Full cost on the C3:**
+- +514 B static;
+- +768 B heap at runtime for the `sys_evt` stack;
+- two more lwIP socket slots, which only use memory while open.
 
 - **Static RAM:** most of the `.bss` growth is the two to four extra lwIP socket slots (L17). The rest are a few new statics.
 - **Runtime (not static):** `sys_evt` gets 768 B more stack from the heap on every env (M6).
 - **S3 envs:** most internal allocations above 4 KB and the mbedTLS buffers now come from PSRAM (M5), so internal heap headroom under load should rise. That still has to be measured.
 - **Flash:** the image grows by about 4.3 KB (C3) and 4.0 KB (S3).
 - **Build:** all three envs build with **0 warnings**.
-- **Version label (L11):**
-  - The C3 and GEEK images carry the commit hash (`e851fba` at the time of the final build).
-  - The Pocket image, built right after the GEEK, shows `e851fba-dirty`. The GEEK build had rewritten the tracked `dependencies.lock` with `target: esp32s3`, so the tree really was modified. This is a pre-existing repo quirk.
-  - Possible fixes: ignore `dependencies.lock`, or keep one per target. The user decides.
+- **Version label (L11):** the final C3, GEEK and Pocket images (built in that order from commit `ad8392d`) all carry `ad8392d` with no `-dirty` suffix, although the builds rewrote the tracked `dependencies.lock`.
+  - `dependencies.lock` being rewritten per target is a pre-existing repo quirk. Possible fixes: ignore the file, or keep one per target. The user decides.
 
 ## Merge notes
 
