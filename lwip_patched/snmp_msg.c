@@ -341,7 +341,11 @@ snmp_receive(void *handle, struct pbuf *p, const ip_addr_t *source_ip, u16_t por
         }
       }
 #if LWIP_SNMP_V3
-      else {
+      /* PATCH (interop): notWritable set while parsing (SET with an empty write
+       * community: "all objects read-only") is an ordinary response error, not a USM report.
+       * Upstream sent it into the report switch below, whose default case dropped the request,
+       * so a SET to the read-only agent timed out instead of answering notWritable. */
+      else if (request.error_status != SNMP_ERR_NOTWRITABLE) {
         struct snmp_varbind vb;
 
         vb.next = NULL;

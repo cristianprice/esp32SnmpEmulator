@@ -29,7 +29,7 @@ LWIP_CFLAGS := -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize=shif
                -I$(LP) -I$(LWIP)/src/include -I$(LWIP)/contrib/ports/unix/port/include -I$(LWIPSNMP)
 LWIP_SRCS := $(LWIPSNMP)/snmp_asn1.c $(LWIPSNMP)/snmp_pbuf_stream.c $(LWIP)/src/core/pbuf.c \
              $(LWIP)/src/core/def.c $(LWIP)/src/core/mem.c $(LWIP)/src/core/memp.c $(LP)/stubs.c $(LP)/test_lwip_parse.c
-PATCHED_DEFS := -DSNMP_MSG_REQUEST_CHECK=test_request_check
+PATCHED_DEFS := -DSNMP_MSG_REQUEST_CHECK=test_request_check -DEXPECT_RO_SET_ANSWER
 
 $(OUT):
 	mkdir -p $(OUT)
