@@ -1,7 +1,10 @@
 # Host tests for the SNMP agent (gcc, ASan/UBSan). Run on a Linux host with the PlatformIO
 # ESP-IDF package installed:
+#   make test            unit tests of the portable agent code (ASan/UBSan):
+#                        test_peek: malformed-frame corpus through the pre-parse (review H1)
 #   make lwip            lwIP's SNMP parser as the device builds it (lwip_patched/snmp_msg.c):
-#                        oversize v3 header fields are parse errors (review C1)
+#                        oversize v3 header fields are parse errors (review C1), the request
+#                        check hook binds lwIP to the pre-parse (H1, incl. a differential fuzz)
 #   make lwip-unpatched  the same frames against the unpatched IDF snmp_msg.c: ASan must report
 #                        the stack overflow (proves that `make lwip` detects C1)
 #   make all-tests       everything above
@@ -21,13 +24,22 @@ LWIP_CFLAGS := -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize=shif
                -I$(LP) -I$(LWIP)/src/include -I$(LWIP)/contrib/ports/unix/port/include -I$(LWIPSNMP)
 LWIP_SRCS := $(LWIPSNMP)/snmp_asn1.c $(LWIPSNMP)/snmp_pbuf_stream.c $(LWIP)/src/core/pbuf.c \
              $(LWIP)/src/core/def.c $(LWIP)/src/core/mem.c $(LWIP)/src/core/memp.c $(LP)/stubs.c $(LP)/test_lwip_parse.c
-PATCHED_DEFS :=
+PATCHED_DEFS := -DSNMP_MSG_REQUEST_CHECK=test_request_check
 
 $(OUT):
 	mkdir -p $(OUT)
 
-$(OUT)/test_lwip_parse: $(ROOT)/lwip_patched/snmp_msg.c $(LWIP_SRCS) $(LP)/lwipopts.h snmp_frames.h | $(OUT)
-	$(CC) $(LWIP_CFLAGS) $(PATCHED_DEFS) $(ROOT)/lwip_patched/snmp_msg.c $(LWIP_SRCS) -o $@
+$(OUT)/test_peek: test_peek.c $(SRC)/snmp_peek.c $(SRC)/snmp_peek.h snmp_frames.h | $(OUT)
+	$(CC) $(CFLAGS) test_peek.c $(SRC)/snmp_peek.c -o $@
+
+test: $(OUT)/test_peek
+	$(OUT)/test_peek
+
+$(OUT)/snmp_peek.o: $(SRC)/snmp_peek.c $(SRC)/snmp_peek.h | $(OUT)
+	$(CC) $(CFLAGS) -c $(SRC)/snmp_peek.c -o $@
+
+$(OUT)/test_lwip_parse: $(ROOT)/lwip_patched/snmp_msg.c $(LWIP_SRCS) $(LP)/lwipopts.h snmp_frames.h $(OUT)/snmp_peek.o | $(OUT)
+	$(CC) $(LWIP_CFLAGS) $(PATCHED_DEFS) $(ROOT)/lwip_patched/snmp_msg.c $(LWIP_SRCS) $(OUT)/snmp_peek.o -o $@
 
 $(OUT)/test_lwip_unpatched: $(LWIPSNMP)/snmp_msg.c $(LWIP_SRCS) $(LP)/lwipopts.h snmp_frames.h | $(OUT)
 	$(CC) $(LWIP_CFLAGS) $(LWIPSNMP)/snmp_msg.c $(LWIP_SRCS) -o $@
@@ -41,9 +53,9 @@ lwip-unpatched: $(OUT)/test_lwip_unpatched
 	grep -m1 -E "stack-buffer-overflow|stack-use-after|buffer-overflow" $(OUT)/unpatched.log && \
 	    echo "OK: ASan reports the overflow in the unpatched IDF snmp_msg.c"
 
-all-tests: lwip lwip-unpatched
+all-tests: test lwip lwip-unpatched
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: lwip lwip-unpatched all-tests clean
+.PHONY: test lwip lwip-unpatched all-tests clean

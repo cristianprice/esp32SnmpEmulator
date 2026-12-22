@@ -63,6 +63,15 @@
 
 #include <string.h>
 
+#ifdef SNMP_MSG_REQUEST_CHECK
+/* PATCH (security, request binding): called with the version and the community
+ * (v1/v2c) or msgUserName (v3) exactly as this parser decoded them, before any community
+ * compare, user lookup or MIB access. Returning 0 drops the frame silently. The receive task
+ * uses it to make sure that lwIP processes the same version and principal that its own
+ * pre-parse (src/snmp_peek.c) chose the access rights for (src/snmp_agent.c). */
+u8_t SNMP_MSG_REQUEST_CHECK(u8_t version, const char *name);
+#endif
+
 #define SNMP_V3_AUTH_FLAG      0x01
 #define SNMP_V3_PRIV_FLAG      0x02
 
@@ -946,6 +955,12 @@ snmp_parse_inbound_frame(struct snmp_request *request)
     IF_PARSE_EXEC(snmp_asn1_dec_raw(&pbuf_stream, tlv.value_len, request->msg_user_name,
                                     &u16_value, SNMP_V3_MAX_USER_LENGTH - 1));
     request->msg_user_name_len = (u8_t)u16_value;
+#ifdef SNMP_MSG_REQUEST_CHECK
+    /* PATCH (security, request binding), see the declaration above */
+    if (!SNMP_MSG_REQUEST_CHECK(request->version, (const char *)request->msg_user_name)) {
+      return ERR_ARG;
+    }
+#endif
 
     /* msgAuthenticationParameters */
     memset(request->msg_authentication_parameters, 0, SNMP_V3_MAX_AUTH_PARAM_LENGTH);
@@ -1188,6 +1203,12 @@ snmp_parse_inbound_frame(struct snmp_request *request)
     }
     /* add zero terminator */
     request->community[request->community_strlen] = 0;
+#ifdef SNMP_MSG_REQUEST_CHECK
+    /* PATCH (security, request binding), see the declaration above */
+    if (!SNMP_MSG_REQUEST_CHECK(request->version, (const char *)request->community)) {
+      return ERR_ARG;
+    }
+#endif
   }
 
   /* decode PDU type (next container level) */

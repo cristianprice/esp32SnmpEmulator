@@ -41,7 +41,10 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     LWIP_SNMP_CONFIGURE_VERSIONS=1
     SNMP_MAX_OCTET_STRING_LEN=255
     SNMP_MAX_COMMUNITY_STR_LEN=32
-    SNMP_TRAP_DESTINATIONS=1)
+    SNMP_TRAP_DESTINATIONS=1
+    # lwip_patched/snmp_msg.c: lwIP checks its own parse against the receive loop's pre-parse
+    # (review H1, snmp_agent.c)
+    SNMP_MSG_REQUEST_CHECK=snmp_agent_request_check)
 # lwIP sources trip a few warnings under ESP-IDF's -Werror set
 set_source_files_properties(${lwip_snmp_sources} PROPERTIES COMPILE_OPTIONS "-Wno-error;-Wno-unused-function;-Wno-format")
 

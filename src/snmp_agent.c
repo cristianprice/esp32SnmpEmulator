@@ -23,6 +23,7 @@
 #include "config_store.h"
 #include "mib.h"
 #include "ber.h"
+#include "snmp_peek.h"
 
 static const char *TAG = "snmp";
 
@@ -49,19 +50,27 @@ typedef struct {
 
 static community_t s_comms[CFG_MAX_COMMUNITIES];
 static int s_ncomms;
-/* lwIP knows one read and one write community; the receive loop points both at the
- * community of the current request (or at a value no request can carry). */
+/* lwIP knows one read and one write community. While a request is processed, the receive loop
+ * points both at the community the pre-parse matched (v1/v2c) or at s_v3_comm (v3: lwIP only
+ * copies it into the request). Outside a request both are "", which lwIP never accepts (it
+ * rejects an empty community), and the request check hook refuses any frame that was not
+ * bound by the receive loop, so no internal value can be matched by bytes on the wire. */
 static char s_req_comm[33];
-static const char s_no_comm[] = "\x01";
-static const char s_v3_comm[] = "\x01v3";
+static const char s_v3_comm[] = "v3";
 static u8_t s_sysdescr[129], s_sysname[65], s_syscontact[129], s_syslocation[129];
 static u16_t s_sysdescr_len, s_sysname_len, s_syscontact_len, s_syslocation_len;
 static u32_t s_ent_oid_buf[SNMP_MAX_OBJ_ID_LEN];
 static struct snmp_obj_id s_ent_oid;
 static volatile int s_port = 161;
 static volatile bool s_rebind;
-static bool s_req_rw = true;   /* set per request by the receive loop */
-static bool s_req_v3;
+static bool s_req_rw;          /* set per request by the receive loop; false outside a request */
+/* Security (review H1): the request lwIP may process, as chosen by the pre-parse. lwIP's parser
+ * calls snmp_agent_request_check() (SNMP_MSG_REQUEST_CHECK in lwip_patched/snmp_msg.c) with the
+ * version and community/user it decoded itself; anything else is dropped there.
+ * Disarmed (version -1) outside snmp_receive(). */
+static int s_bind_ver = -1;
+static char s_bind_name[SNMP_PEEK_NAME_MAX + 1];
+static uint8_t s_rx[1500];     /* pre-parse copy of the datagram (was a static in peek_request) */
 
 static const struct snmp_mib *s_mibs[4];
 
@@ -279,51 +288,71 @@ static void apply_config(unsigned changes)
 
 /* ---------- request loop ---------- */
 
-/* Read the USM user name (plaintext even with privacy) so set_test can enforce ro/rw per v3 user. */
-static void peek_request(struct pbuf *p)
+u8_t snmp_agent_request_check(u8_t version, const char *name);   /* SNMP_MSG_REQUEST_CHECK */
+
+u8_t snmp_agent_request_check(u8_t version, const char *name)
 {
-    static uint8_t buf[1500];
-    s_req_rw = true;
-    s_req_v3 = false;
-    u16_t len = pbuf_copy_partial(p, buf, sizeof(buf), 0);
-    ber_r_t r, msg, gd, spr, usm;
-    int64_t ver;
-    const uint8_t *sp, *s;
-    size_t splen, slen;
-    snmp_set_community(s_no_comm);
-    snmp_set_community_write(s_no_comm);
-    ber_r_init(&r, buf, len);
-    if (!ber_enter(&r, 0x30, &msg) || !ber_get_int(&msg, &ver)) return;
-    if (ver != 3) {
-        s_req_rw = false;
-        if (!ber_get_str(&msg, 0x04, &s, &slen)) return;
-        const community_t *c = find_community(s, slen);
-        if (!c) return;   /* lwIP rejects it as a bad community */
-        strlcpy(s_req_comm, c->name, sizeof(s_req_comm));
-        snmp_set_community(s_req_comm);
-        /* lwIP drops SETs from a non-write community without a reply, so let every known
-         * community through and refuse writes in the MIB set_test (s_req_rw) instead */
-        snmp_set_community_write(s_req_comm);
-        s_req_rw = c->rw;
+    if (s_bind_ver >= 0 && version == s_bind_ver && name && !strcmp(name, s_bind_name)) return 1;
+    ESP_LOGD(TAG, "dropped a request that lwIP and the pre-parse read differently");
+    return 0;
+}
+
+static bool version_enabled(int ver)
+{
+    return ver == SNMP_PEEK_V1 ? snmp_v1_enabled() : ver == SNMP_PEEK_V2C ? snmp_v2c_enabled() : snmp_v3_enabled();
+}
+
+/* Fail closed (review H1): a packet reaches lwIP only when the strict pre-parse accepts it and,
+ * for v1/v2c, its community is configured. The write right comes from that community, or for
+ * v3 from the user lwIP authenticates: the request check hook makes lwIP drop the frame unless
+ * it decodes the same version and community/user name as the pre-parse. v3 frames with an
+ * unknown or empty user still go to lwIP (discovery, unknownUserName reports), read-only. */
+static void handle_request(struct netconn *conn, struct netbuf *nb)
+{
+    struct pbuf *p = nb->p;
+    snmp_peek_t pk;
+    bool fits = p && p->tot_len <= sizeof(s_rx);
+    if (!fits || !snmp_peek(s_rx, pbuf_copy_partial(p, s_rx, sizeof(s_rx), 0), &pk)) {
+        snmp_stats.inpkts++;
+        if (fits && pk.ver == SNMP_PEEK_BAD_VERSION) snmp_stats.inbadversions++;
+        else snmp_stats.inasnparseerrs++;
         return;
     }
-    /* v3: lwIP copies the read community into the request and checks it against the write
-     * community for SETs, so make both equal; per-user ro/rw is enforced in the MIB set_test. */
-    snmp_set_community(s_v3_comm);
-    snmp_set_community_write(s_v3_comm);
-    s_req_v3 = true;
-    s_req_rw = false;   /* v3: deny writes unless the user is rw */
-    int64_t tmp;
-    if (!ber_enter(&msg, 0x30, &gd) || !ber_get_str(&msg, 0x04, &sp, &splen)) return;
-    ber_r_init(&spr, sp, splen);
-    if (!ber_enter(&spr, 0x30, &usm) || !ber_get_str(&usm, 0x04, &s, &slen) ||
-        !ber_get_int(&usm, &tmp) || !ber_get_int(&usm, &tmp) || !ber_get_str(&usm, 0x04, &s, &slen) || slen > 32)
+    if (!version_enabled(pk.ver)) {
+        snmp_stats.inpkts++;
+        snmp_stats.inbadversions++;
         return;
-    char name[33];
-    memcpy(name, s, slen);
-    name[slen] = 0;
-    const v3_user_t *u = find_user(name);
-    s_req_rw = u && u->rw;
+    }
+    if (pk.ver != SNMP_PEEK_V3) {
+        const community_t *c = find_community((const uint8_t *)pk.name, strlen(pk.name));
+        if (!c) {
+            snmp_stats.inpkts++;
+            snmp_stats.inbadcommunitynames++;
+            return;
+        }
+        strlcpy(s_req_comm, c->name, sizeof(s_req_comm));
+        /* lwIP drops SETs from a non-write community without a reply, so let every known
+         * community through and refuse writes in the MIB set_test (s_req_rw) instead */
+        snmp_set_community(s_req_comm);
+        snmp_set_community_write(s_req_comm);
+        s_req_rw = c->rw;
+    } else {
+        /* v3: lwIP copies the read community into the request and checks it against the write
+         * community for SETs, so make both equal; per-user ro/rw is enforced in the MIB set_test
+         * for the user lwIP authenticates (bound below) */
+        snmp_set_community(s_v3_comm);
+        snmp_set_community_write(s_v3_comm);
+        const v3_user_t *u = pk.name[0] ? find_user(pk.name) : NULL;
+        s_req_rw = u && u->rw;
+    }
+    s_bind_ver = pk.ver;
+    strlcpy(s_bind_name, pk.name, sizeof(s_bind_name));
+    snmp_receive(conn, p, &nb->addr, nb->port);
+    s_bind_ver = -1;
+    s_bind_name[0] = 0;
+    s_req_rw = false;
+    snmp_set_community("");
+    snmp_set_community_write("");
 }
 
 bool snmp_agent_request_can_write(void) { return s_req_rw; }
@@ -359,8 +388,7 @@ static void snmp_task(void *arg)
         struct netbuf *buf = NULL;
         if (netconn_recv(conn, &buf) == ERR_OK) {
             cfg_lock();
-            peek_request(buf->p);
-            snmp_receive(conn, buf->p, &buf->addr, buf->port);
+            handle_request(conn, buf);
             cfg_unlock();
             netbuf_delete(buf);
         }
@@ -375,8 +403,8 @@ void snmp_agent_start(void)
     snmp_mib2_set_sysname_readonly(s_sysname, &s_sysname_len);
     snmp_mib2_set_syscontact_readonly(s_syscontact, &s_syscontact_len);
     snmp_mib2_set_syslocation_readonly(s_syslocation, &s_syslocation_len);
-    snmp_set_community(s_no_comm);
-    snmp_set_community_write(s_no_comm);
+    snmp_set_community("");
+    snmp_set_community_write("");
     snmp_set_auth_traps_enabled(0);                 /* traps only via MCP send_trap */
     s_ent_oid.len = 0;
     apply_config(CFG_CH_ALL);
