@@ -74,7 +74,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in 
 | esp32s3pocket (DIRAM) | 148,215 → 148,895 | +680 B | +72 | +608 | 193,545 → 192,865 | +120 | +192 | +8,208 B |
 
 - The combined cost is the sum of the two branches (the C3 is 8 B under the sum, from alignment).
-- **Runtime (not static):** `sys_evt` takes 768 B more stack from the heap on every env (rob M6), and the C3 and S3 have two more lwIP socket slots (rob L17), which only use memory while open.
+- **Runtime (not static):** `sys_evt` takes 768 B more stack from the heap on every env (rob M6), and lwIP has more socket slots, 24 → 26 on the C3 and 24 → 28 on the S3 (rob L17), which only use memory while open.
 - **Lower transient heap:** one `mib_build` per config edit instead of two (sec H5).
 - **Builds:** all three envs built from deleted `sdkconfig.<env>` files with **0 warnings** (none in the whole log). The generated files have `CONFIG_LWIP_MAX_SOCKETS` 26 (C3) / 28 (S3), `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072` everywhere, and the PSRAM keys on both S3 envs (quad on the GEEK, octal on the Pocket).
 - Base figures are the `111f0d3` builds both branches measured (identical in both docs).
@@ -90,7 +90,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in 
 
 ## Device test plan (when a board is connected)
 
-Flash one env at a time with this branch (`pio run -e <env> -t upload`) after deleting `sdkconfig.<env>`, with the default config. Repeat on the C3 first (least RAM), then the GEEK and the Pocket. Scripts take the device IP (MCP port 8080) and exit non-zero on a failure.
+Flash one env at a time with this branch (`pio run -e <env> -t upload`; `platformio.ini` uploads to `/dev/ttyACM0`, so first make sure that port is the emulator board) after deleting `sdkconfig.<env>`, with the default config. Repeat on the C3 first (least RAM), then the GEEK and the Pocket. Scripts take the device IP (MCP port 8080) and exit non-zero on a failure.
 
 1. **Baseline:** `python3 test/device/m6_health.py <ip>`. Record `firmware` (must be the commit's short hash with no `-dirty`, L11), task stack marks and `heap_internal`. Every task must have ≥ 1 KB free.
 2. **H2:** `python3 test/device/h2_json_depth.py <ip>`. Changes nothing.
