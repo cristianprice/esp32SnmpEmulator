@@ -13,8 +13,9 @@ typedef struct mib_view mib_view_t;
 /* Validate the mib section of `root` and build its instance view (out may be NULL for a dry run). */
 bool  mib_build(const cJSON *root, mib_view_t **out, char *err, size_t n);
 void  mib_view_free(mib_view_t *v);
-/* Rebuild the active view from the live config (config listener). */
-void  mib_apply(void);
+/* Make `v` (built from the config tree that is installed at the same time) the active view and
+ * return the previous one, which the caller frees together with the old tree (review H5). */
+mib_view_t *mib_install(mib_view_t *v);
 const struct snmp_mib *mib_enterprise(void);
 const struct snmp_mib *mib_mib2(void);        /* lwIP MIB-II with config overrides */
 int   mib_instance_count(void);

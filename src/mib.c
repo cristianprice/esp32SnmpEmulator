@@ -51,7 +51,9 @@ static const snmp_oid_t MIB2_PREFIX = { .len = 6, .v = {1, 3, 6, 1, 2, 1} };
 static bool in_mib2(const snmp_oid_t *o) { return oid_is_prefix(&MIB2_PREFIX, o); }
 
 static mib_view_t *s_view;
-static u32_t s_base[SNMP_MAX_OID_LEN];
+/* enterprise MIB base; the default until the first view is installed, never empty (an empty
+ * base would make the MIB match every OID) */
+static u32_t s_base[SNMP_MAX_OID_LEN] = {1, 3, 6, 1, 4, 1, 99999};
 
 /* ---------- view building ---------- */
 
@@ -499,7 +501,7 @@ static const struct snmp_leaf_node s_ent_node = {
     .get_next_instance = ent_get_next_instance,
 };
 
-static struct snmp_mib s_ent_mib = { .base_oid = s_base, .base_oid_len = 0, .root_node = &s_ent_node.node };
+static struct snmp_mib s_ent_mib = { .base_oid = s_base, .base_oid_len = 7, .root_node = &s_ent_node.node };
 
 const struct snmp_mib *mib_enterprise(void) { return &s_ent_mib; }
 
@@ -647,22 +649,19 @@ const struct snmp_mib *mib_mib2(void) { return &s_mib2_mib; }
 
 int mib_instance_count(void) { return s_view ? s_view->n : 0; }
 
-void mib_apply(void)
+/* Review H5: the view holds pointers into the config tree, so it is built from the candidate
+ * tree before that tree is installed (config_store.c) and swapped together with it. A failed
+ * build rejects the change and leaves the old tree and view untouched. Lock held. */
+mib_view_t *mib_install(mib_view_t *v)
 {
-    char err[160];
-    mib_view_t *v = NULL;
-    cfg_lock();
-    if (!mib_build(cfg_root(), &v, err, sizeof(err))) {
-        ESP_LOGE(TAG, "MIB rebuild failed: %s", err);
-        cfg_unlock();
-        return;
-    }
-    mib_view_free(s_view);
+    mib_view_t *old = s_view;
     s_view = v;
-    memcpy(s_base, v->base.v, v->base.len * 4u);
-    s_ent_mib.base_oid_len = v->base.len;
-    cfg_unlock();
-    ESP_LOGI(TAG, "enterprise MIB: %d instances", v->n);
+    if (v) {
+        memcpy(s_base, v->base.v, v->base.len * 4u);
+        s_ent_mib.base_oid_len = v->base.len;
+        ESP_LOGI(TAG, "enterprise MIB: %d instances", v->n);
+    }
+    return old;
 }
 
 /* ---------- refs / access for MCP + traps ---------- */

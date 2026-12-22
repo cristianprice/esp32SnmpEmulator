@@ -3,6 +3,9 @@
 #   make test            unit tests of the portable agent code (ASan/UBSan):
 #                        test_peek: malformed-frame corpus through the pre-parse (review H1)
 #                        test_v3_limits: engine ID + user name limits (review H6)
+#   make cfg             config tree + MIB view swap with every mib.c allocation failed once
+#                        (review H5); make cfg-unfixed: the same against main, ASan must
+#                        report the use-after-free
 #   make lwip            lwIP's SNMP parser as the device builds it (lwip_patched/snmp_msg.c):
 #                        oversize v3 header fields are parse errors (review C1), the request
 #                        check hook binds lwIP to the pre-parse (H1, incl. a differential fuzz)
@@ -62,9 +65,38 @@ lwip-unpatched: $(OUT)/test_lwip_unpatched
 	grep -m1 -E "stack-buffer-overflow|stack-use-after|buffer-overflow" $(OUT)/unpatched.log && \
 	    echo "OK: ASan reports the overflow in the unpatched IDF snmp_msg.c"
 
-all-tests: test lwip lwip-unpatched
+# ---- config tree + MIB view swap under allocation failure (review H5)
+CS       := cfg_swap
+BASE     ?= 111f0d3
+GITDIR   ?= $(ROOT)
+CS_FLAGS := -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize=shift -fno-omit-frame-pointer -D_GNU_SOURCE -w \
+            -I$(CS)/stubs -I$(CJSON) -I$(LP) -I$(LWIP)/src/include -I$(LWIP)/contrib/ports/unix/port/include -I$(LWIPSNMP)
+CS_COMMON := $(SRC)/mib_value.c $(SRC)/ber.c $(LWIPSNMP)/snmp_core.c $(LWIP)/src/core/def.c $(CS)/test_cfg_swap.c
+
+$(OUT)/test_cfg_swap: $(SRC)/config_store.c $(SRC)/mib.c $(SRC)/mib.h $(SRC)/v3_limits.c $(CS_COMMON) $(OUT)/cJSON.o | $(OUT)
+	$(CC) $(CS_FLAGS) -I$(SRC) -include $(CS)/stubs/tfail.h -c $(SRC)/mib.c -o $(OUT)/cs_mib.o
+	$(CC) $(CS_FLAGS) -I$(SRC) $(SRC)/config_store.c $(SRC)/v3_limits.c $(CS_COMMON) $(OUT)/cs_mib.o $(OUT)/cJSON.o -o $@
+
+# the same test against config_store.c/mib.c of $(BASE) (main before this branch)
+$(OUT)/test_cfg_unfixed: $(CS_COMMON) $(OUT)/cJSON.o | $(OUT)
+	mkdir -p $(OUT)/unfixed
+	for f in config_store.c mib.c mib.h; do git -C $(GITDIR) show $(BASE):src/$$f > $(OUT)/unfixed/$$f || exit 1; done
+	$(CC) $(CS_FLAGS) -I$(OUT)/unfixed -I$(SRC) -include $(CS)/stubs/tfail.h -c $(OUT)/unfixed/mib.c -o $(OUT)/cs_mib_unfixed.o
+	$(CC) $(CS_FLAGS) -DUNFIXED -I$(OUT)/unfixed -I$(SRC) $(OUT)/unfixed/config_store.c $(CS_COMMON) $(OUT)/cs_mib_unfixed.o \
+	    $(OUT)/cJSON.o -o $@
+
+cfg: $(OUT)/test_cfg_swap
+	$(OUT)/test_cfg_swap
+
+cfg-unfixed: $(OUT)/test_cfg_unfixed
+	@if $(OUT)/test_cfg_unfixed > $(OUT)/cfg_unfixed.log 2>&1; then \
+	    echo "unfixed config swap was NOT caught"; exit 1; fi; \
+	grep -m1 -E "heap-use-after-free" $(OUT)/cfg_unfixed.log && \
+	    echo "OK: ASan reports the use-after-free in the unfixed config swap ($(BASE))"
+
+all-tests: test lwip lwip-unpatched cfg cfg-unfixed
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: test lwip lwip-unpatched all-tests clean
+.PHONY: test lwip lwip-unpatched cfg cfg-unfixed all-tests clean

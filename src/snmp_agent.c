@@ -291,7 +291,6 @@ static void apply_config(unsigned changes)
         build_engine_id();
         apply_users();
     }
-    if (changes & (CFG_CH_MIB | CFG_CH_AGENT)) mib_apply();
     cfg_unlock();
 }
 

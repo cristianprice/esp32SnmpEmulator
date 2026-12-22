@@ -100,6 +100,7 @@ bool cfg_bool(const char *path, bool def)
 /* ---------- validation ---------- */
 
 #define ERR(...) do { snprintf(err, n, __VA_ARGS__); return false; } while (0)
+#define ERR_VIEW(...) do { snprintf(err, n, __VA_ARGS__); goto fail_view; } while (0)
 
 static bool opt_string(const cJSON *obj, const char *key, size_t maxlen, const char *ctx, char *err, size_t n)
 {
@@ -215,7 +216,8 @@ const char *cfg_str_of(const cJSON *obj, const char *key, const char *def)
     return cJSON_IsString(j) ? j->valuestring : def;
 }
 
-bool cfg_validate(const cJSON *root, char *err, size_t n)
+/* Validates root; with view != NULL also returns the MIB view built from it (review H5). */
+static bool validate_root(const cJSON *root, mib_view_t **view, char *err, size_t n)
 {
     if (!cJSON_IsObject(root)) ERR("config must be a JSON object");
     const cJSON *sec;
@@ -249,30 +251,38 @@ bool cfg_validate(const cJSON *root, char *err, size_t n)
         if (!validate_v3(cJSON_GetObjectItemCaseSensitive(sec, "v3"), err, n)) return false;
     }
 
-    if (!mib_build(root, NULL, err, n)) return false;
+    if (!mib_build(root, view, err, n)) return false;
 
-    if (!opt_object(root, "display", &sec, err, n)) return false;
+    if (!opt_object(root, "display", &sec, err, n)) goto fail_view;
     if (sec && !(opt_int(sec, "sda", 0, BOARD_GPIO_MAX, "display", err, n) && opt_int(sec, "scl", 0, BOARD_GPIO_MAX, "display", err, n) &&
                  opt_int(sec, "width", 8, 128, "display", err, n) && opt_int(sec, "height", 8, 64, "display", err, n) &&
                  opt_int(sec, "x_offset", 0, 120, "display", err, n) && opt_int(sec, "y_offset", 0, 56, "display", err, n)))
-        return false;
+        goto fail_view;
 
-    if (!opt_object(root, "logging", &sec, err, n)) return false;
+    if (!opt_object(root, "logging", &sec, err, n)) goto fail_view;
     if (sec) {
         static const char *const lv[] = {"none", "error", "warn", "info", "debug", "verbose", NULL};
         const cJSON *l = cJSON_GetObjectItemCaseSensitive(sec, "level");
-        if (l && (!cJSON_IsString(l) || !one_of(l->valuestring, lv))) ERR("logging.level: none|error|warn|info|debug|verbose");
+        if (l && (!cJSON_IsString(l) || !one_of(l->valuestring, lv))) ERR_VIEW("logging.level: none|error|warn|info|debug|verbose");
         const cJSON *levels = cJSON_GetObjectItemCaseSensitive(sec, "levels");
         if (levels) {
-            if (!cJSON_IsObject(levels)) ERR("logging.levels: must be an object");
+            if (!cJSON_IsObject(levels)) ERR_VIEW("logging.levels: must be an object");
             const cJSON *t;
             cJSON_ArrayForEach(t, levels) {
-                if (!cJSON_IsString(t) || !one_of(t->valuestring, lv)) ERR("logging.levels.%s: invalid level", t->string);
+                if (!cJSON_IsString(t) || !one_of(t->valuestring, lv)) ERR_VIEW("logging.levels.%s: invalid level", t->string);
             }
         }
     }
     return true;
+fail_view:
+    if (view) {
+        mib_view_free(*view);
+        *view = NULL;
+    }
+    return false;
 }
+
+bool cfg_validate(const cJSON *root, char *err, size_t n) { return validate_root(root, NULL, err, n); }
 
 /* ---------- load / save ---------- */
 
@@ -299,7 +309,7 @@ static char *read_file(const char *path, char *err, size_t n)
     return buf;
 }
 
-static cJSON *parse_and_validate(const char *text, char *err, size_t n)
+static cJSON *parse_and_validate(const char *text, mib_view_t **view, char *err, size_t n)
 {
     const char *where = NULL;
     cJSON *root = cJSON_ParseWithOpts(text, &where, false);
@@ -307,17 +317,17 @@ static cJSON *parse_and_validate(const char *text, char *err, size_t n)
         snprintf(err, n, "JSON parse error near offset %d", where ? (int)(where - text) : -1);
         return NULL;
     }
-    if (!cfg_validate(root, err, n)) {
+    if (!validate_root(root, view, err, n)) {
         cJSON_Delete(root);
         return NULL;
     }
     return root;
 }
 
-static cJSON *load_defaults(void)
+static cJSON *load_defaults(mib_view_t **view)
 {
     char err[160];
-    cJSON *root = parse_and_validate(s_defaults_json, err, sizeof(err));
+    cJSON *root = parse_and_validate(s_defaults_json, view, err, sizeof(err));
     if (!root) {
         ESP_LOGE(TAG, "built-in defaults invalid: %s", err);
         root = cJSON_CreateObject();
@@ -334,12 +344,12 @@ static bool apply_http_config(const cJSON *root, char *err, size_t n)
            http_sim_apply(root, err, n);
 }
 
-static cJSON *load_from_flash(char *err, size_t n)
+static cJSON *load_from_flash(mib_view_t **view, char *err, size_t n)
 {
     if (!s_storage_ok) { snprintf(err, n, "storage not mounted"); return NULL; }
     char *text = read_file(CFG_PATH, err, n);
     if (!text) return NULL;
-    cJSON *root = parse_and_validate(text, err, n);
+    cJSON *root = parse_and_validate(text, view, err, n);
     free(text);
     return root;
 }
@@ -360,7 +370,8 @@ esp_err_t cfg_init(void)
     }
 
     char err[160] = "";
-    cJSON *root = load_from_flash(err, sizeof(err));
+    mib_view_t *view = NULL;
+    cJSON *root = load_from_flash(&view, err, sizeof(err));
     if (root) {
         ESP_LOGI(TAG, "config loaded from %s", CFG_PATH);
         s_root = root;
@@ -368,29 +379,45 @@ esp_err_t cfg_init(void)
         events_post(EV_CFG_LOADED, "CFG LOADED");
     } else {
         ESP_LOGW(TAG, "using built-in defaults (%s)", err);
-        s_root = load_defaults();
+        s_root = load_defaults(&view);
         s_source = "defaults";
         events_post(EV_CFG_ERROR, "CFG DEFAULTS");
     }
+    /* the view of the tree just installed (NULL if even that build failed: empty enterprise
+     * MIB and no MIB-II overrides until the next successful change) */
+    mib_view_free(mib_install(view));
     s_dirty = false;
     return ESP_OK;
+}
+
+/* Review H5: installs root together with the MIB view built from it, then frees the old tree
+ * and the old view (which points into it). Lock held. */
+static void install(cJSON *root, mib_view_t *view, unsigned changes)
+{
+    cJSON *old = s_root;
+    s_root = root;
+    mib_view_t *old_view = mib_install(view);
+    notify(changes);
+    mib_view_free(old_view);
+    cJSON_Delete(old);
 }
 
 bool cfg_replace(cJSON *candidate, unsigned changes, char *err, size_t n)
 {
     cfg_lock();
-    /* v3 user name limits (review H6) apply to new and changed users and to engine ID changes;
-     * a stored user that does not fit is only disabled (see v3_limits.h) */
-    if (!cfg_validate(candidate, err, n) || !v3_check_user_limits(candidate, s_root, err, n) ||
+    /* The MIB view is built from the candidate here (review H5): if that fails (also on a
+     * transient OOM), the change is rejected and the live tree and view stay as they are.
+     * v3 user name limits (review H6) apply to new and changed users and to engine ID changes;
+     * a stored user that does not fit is only disabled (see v3_limits.h). */
+    mib_view_t *view = NULL;
+    if (!validate_root(candidate, &view, err, n) || !v3_check_user_limits(candidate, s_root, err, n) ||
         !apply_http_config(candidate, err, n)) {
+        mib_view_free(view);
         cfg_unlock();
         return false;
     }
-    cJSON *old = s_root;
-    s_root = candidate;
     s_dirty = true;
-    notify(changes);
-    cJSON_Delete(old);
+    install(candidate, view, changes);
     cfg_unlock();
     return true;
 }
@@ -502,18 +529,17 @@ esp_err_t cfg_save(char *err, size_t n)
 bool cfg_reload(char *err, size_t n)
 {
     cfg_lock();
-    cJSON *root = load_from_flash(err, n);
+    mib_view_t *view = NULL;
+    cJSON *root = load_from_flash(&view, err, n);
     if (!root || !apply_http_config(root, err, n)) {
+        mib_view_free(view);
         cJSON_Delete(root);
         cfg_unlock();
         return false;
     }
-    cJSON *old = s_root;
-    s_root = root;
     s_source = "flash";
     s_dirty = false;
-    notify(CFG_CH_ALL);
-    cJSON_Delete(old);
+    install(root, view, CFG_CH_ALL);
     cfg_unlock();
     events_post(EV_CFG_LOADED, "CFG RELOADED");
     return true;
@@ -522,7 +548,7 @@ bool cfg_reload(char *err, size_t n)
 bool cfg_factory_reset(char *err, size_t n)
 {
     cfg_lock();
-    cJSON *root = load_defaults();
+    cJSON *root = load_defaults(NULL);
     bool ok = root && cfg_replace(root, CFG_CH_ALL, err, n);
     if (ok) s_source = "defaults";
     else cJSON_Delete(root);
