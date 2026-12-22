@@ -13,7 +13,7 @@ int64_t mcp_io_deadline_us(int64_t now_us, size_t len);
 
 /* One receive step: > 0 bytes read, MCP_RECV_TIMEOUT when nothing arrived within the socket
  * timeout, anything else (0 or negative) when the peer closed or the socket failed. */
-#define MCP_RECV_TIMEOUT (-1)
+#define MCP_RECV_TIMEOUT (-1000)   /* distinct from every socket error code */
 typedef int (*mcp_recv_fn)(void *ctx, char *buf, size_t n);
 typedef int64_t (*mcp_now_fn)(void);
 

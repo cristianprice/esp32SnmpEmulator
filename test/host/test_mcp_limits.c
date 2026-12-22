@@ -11,7 +11,7 @@ static int64_t s_now;
 static int64_t fake_now(void) { return s_now; }
 
 typedef struct {
-    int mode;           /* 0 silent, 1 trickle one byte per timeout, 2 all at once, 3 close */
+    int mode;           /* 0 silent, 1 trickle one byte per timeout, 2 all at once, 3 close, 4 reset (-1) */
     int calls;
 } peer_t;
 
@@ -25,7 +25,8 @@ static int fake_recv(void *ctx, char *buf, size_t n)
     case 0: s_now += SOCK_TIMEOUT_US; return MCP_RECV_TIMEOUT;
     case 1: s_now += SOCK_TIMEOUT_US - 1000000; buf[0] = 'x'; return 1;
     case 2: memset(buf, 'x', n); return (int)n;
-    default: return 0;
+    case 3: return 0;
+    default: return -1;   /* HTTPD_SOCK_ERR_FAIL: must not be mistaken for a timeout */
     }
 }
 
@@ -52,6 +53,11 @@ static void test_body(void)
 
     s_now = 0;
     CHECK(mcp_recv_body(buf, sizeof(buf), fake_recv, fake_now, &closed) == MCP_BODY_CLOSED);
+
+    /* a reset socket ends the loop on the first call instead of spinning until the deadline */
+    peer_t reset = {4, 0};
+    s_now = 0;
+    CHECK(mcp_recv_body(buf, sizeof(buf), fake_recv, fake_now, &reset) == MCP_BODY_CLOSED && reset.calls == 1);
 
     /* deadline formula: 30 s + 1 s per 2 KB */
     CHECK(mcp_io_deadline_us(5, 0) == 5 + 30LL * 1000000);

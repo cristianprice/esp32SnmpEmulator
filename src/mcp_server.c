@@ -176,7 +176,8 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *body)
 static int body_recv(void *ctx, char *buf, size_t n)
 {
     int r = httpd_req_recv(ctx, buf, n);
-    return r == HTTPD_SOCK_ERR_TIMEOUT ? MCP_RECV_TIMEOUT : r;
+    if (r == HTTPD_SOCK_ERR_TIMEOUT) return MCP_RECV_TIMEOUT;
+    return r > 0 ? r : 0;   /* HTTPD_SOCK_ERR_FAIL (-1) etc.: the peer is gone, stop at once */
 }
 
 static int64_t now_us(void) { return esp_timer_get_time(); }
