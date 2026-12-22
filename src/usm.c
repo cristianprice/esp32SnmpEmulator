@@ -19,8 +19,14 @@ typedef struct {
 
 static key_cache_t s_cache[CACHE_N];
 static uint32_t s_stamp;
-static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_lock;   /* s_cache, s_stamp, s_salt; created by usm_init() */
 static uint64_t s_salt;
+
+bool usm_init(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    return s_lock != NULL;
+}
 
 int usm_auth_from_name(const char *s)
 {
@@ -101,7 +107,6 @@ bool usm_localize(int auth, const char *pass, const uint8_t *engine_id, size_t e
     memset(key, 0, 20);
     if (auth == USM_AUTH_NONE) return true;
     if (!pass || elen > USM_ENGINE_ID_MAX) return false;
-    if (!s_lock) s_lock = xSemaphoreCreateMutex();
 
     uint8_t h[20];
     if (!cache_hash(auth, pass, engine_id, elen, h)) return false;   /* no lookup, no insert */
@@ -158,8 +163,10 @@ bool usm_encrypt(int priv, const uint8_t priv_key[20], uint32_t boots, uint32_t 
                  const uint8_t *in, size_t len, uint8_t *out, size_t *out_len, uint8_t salt[USM_SALT_LEN])
 {
     *out_len = 0;
-    if (!s_salt) s_salt = ((uint64_t)esp_random() << 32) | esp_random();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_salt) s_salt = ((uint64_t)esp_random() << 32) | esp_random();   /* seeded at first use, normally after Wi-Fi is up */
     uint64_t sv = s_salt++;
+    xSemaphoreGive(s_lock);
 
     if (priv == USM_PRIV_DES) {
         /* RFC 3414 8.1.1.1: salt = boots | local counter; IV = pre-IV xor salt */

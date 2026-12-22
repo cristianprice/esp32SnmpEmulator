@@ -14,6 +14,10 @@ enum { USM_PRIV_NONE = 0, USM_PRIV_DES = 1, USM_PRIV_AES = 2 };
 #define USM_SALT_LEN       8
 #define USM_ENGINE_ID_MAX  32   /* RFC 3411 SnmpEngineID: 5..32 octets */
 
+/* Creates the cache/salt lock. Call once at boot, before any task that sends traps starts
+ * (trap_sender_init() does). False when out of memory. */
+bool usm_init(void);
+
 int  usm_auth_from_name(const char *s);     /* "md5" | "sha" | "none"; -1 = invalid */
 int  usm_priv_from_name(const char *s);     /* "des" | "aes" | "aes128" | "none"; -1 = invalid */
 

@@ -65,7 +65,7 @@ typedef struct {
 } engine_t;
 
 static engine_t s_engines[ENGINE_CACHE_N];
-static SemaphoreHandle_t s_send_lock;     /* one send_trap call at a time */
+static SemaphoreHandle_t s_send_lock;     /* one send_trap call at a time; created by trap_sender_init() */
 static uint32_t s_sent, s_acked, s_failed, s_paced;
 static int64_t s_bucket_us;               /* token bucket: time at which the bucket is empty */
 
@@ -747,6 +747,13 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
 
 /* ---------- public ---------- */
 
+esp_err_t trap_sender_init(void)
+{
+    if (!usm_init()) return ESP_ERR_NO_MEM;
+    s_send_lock = xSemaphoreCreateMutex();
+    return s_send_lock ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
 cJSON *trap_send(const cJSON *args, char *err, size_t n)
 {
     const cJSON *rcvs = cJSON_GetObjectItemCaseSensitive(args, "receivers");
@@ -774,7 +781,6 @@ cJSON *trap_send(const cJSON *args, char *err, size_t n)
     struct sockaddr_in any = { .sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = htonl(INADDR_ANY) };
     bind(sock, (struct sockaddr *)&any, sizeof(any));
 
-    if (!s_send_lock) s_send_lock = xSemaphoreCreateMutex();
     xSemaphoreTake(s_send_lock, portMAX_DELAY);
 
     char oidstr[160];

@@ -27,7 +27,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
 | M8 | ifIndex / ifType change across Wi-Fi mode switches | skipped: **needs device** confirmation first; fix suggestions in `fixes-fix-robustness.md` | — |
 | M9 | `cfg_lock` held over flash writes and listener restarts | skipped: locking redesign of `config_store.c` / `http_tls.c`, too invasive next to H5 | — |
 | L1 | v3 inform acks not authenticated | skipped: deferred (needs HMAC check + decrypt of the ack) | — |
-| L2 | Unchecked mbedTLS returns in outbound USM (`usm.c`) | fixed: every return checked, key derivation done in `usm.c` with checked calls, nothing cached on failure, key material wiped | all: `L2:` commit |
+| L2 | Unchecked mbedTLS returns in outbound USM (`usm.c`) | fixed: every return checked, key derivation done in `usm.c` with checked calls, nothing cached on failure, key material wiped | all: 61d140f |
 | L3 | Lost updates between MCP edits and SNMP SET | fixed: `cfg_lock` held from copy to commit | rob: d280cea |
 | L4 | lwIP refuses authNoPriv for privacy users | skipped: interop, deferred | — |
 | L5 | lwIP SNMP size limits | skipped: raise only after the M4 RAM measurement (**needs device**) | — |
@@ -35,7 +35,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
 | L7 | No overall send deadline for MCP replies | fixed | rob: e114507 |
 | L8 | `set_wifi` hostname not validated | fixed | rob: 6735a4e |
 | L9 | OID parsing edge cases | fixed: arcs > 2^32 − 1 and bad first arcs refused, `ber_put_oid` refuses overflow | sec: 308206b |
-| L10 | Lazy mutex creation (`usm.c`, `trap_sender.c`) | **not done on either branch** | — |
+| L10 | Lazy mutex creation (`usm.c`, `trap_sender.c`) | fixed: both mutexes created in `trap_sender_init()` from `app_main` before any task starts; lazy creation removed | all: `L10:` commit |
 | L11 | Hard-coded firmware version | fixed: `tools/fw_version.py` (`git describe`, `dependencies.lock` ignored for `-dirty`) | rob: 515ebe4, ad8392d |
 | L12 | Embedded default config may go stale | checked: does not apply (incremental build regenerates it) | rob: — (doc) |
 | L13 | Retained `sdkconfig.<env>` | README: delete `sdkconfig.<env>` after changing defaults | rob: e851fba |
@@ -45,6 +45,8 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
 | L31 (lesson) | No answer to a SET on a read-only agent | patched defensively in `lwip_patched/snmp_msg.c` (not reachable here) | sec: 9951703 |
 
 ## Fixes made on this branch (L2, L10)
+
+Static RAM is unchanged by both (DRAM/DIRAM equal to the fix/all row in the table below on all three envs).
 
 ### L2: unchecked mbedTLS returns in `usm.c` (outbound v3 traps and informs)
 
@@ -66,6 +68,19 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
   - Result: 868 checks, 0 failed.
 - **RAM:** static DRAM/DIRAM +0 B on all three envs; image +820 B (C3), +752 B (GEEK), +748 B (Pocket). Stack in `send_one()`/`usm_localize()` about the same (the 64-byte block and `Ku` replace lwIP's 64/72-byte buffer).
 - **Device check (later):** `send_trap` to a v3 authPriv receiver (MD5+DES and SHA+AES) still works (`snmptrapd` with the same user), and an inform to `snmptrapd` is acked.
+
+### L10: racy lazy mutex creation
+
+- **Where (before):** `usm.c:45` (`if (!s_lock) s_lock = xSemaphoreCreateMutex();` in `usm_localize`) and `trap_sender.c:765` (`if (!s_send_lock) s_send_lock = ...` in `trap_send`). Two tasks entering at once could each create a mutex, and one would lock a different mutex than the other. The `s_salt` seed in `usm_encrypt()` was lazily initialized the same way, without a lock.
+- **Mutexes changed:**
+  - `usm.c` `s_lock` (key cache, LRU stamp, privacy salt counter): created by the new `usm_init()`;
+  - `trap_sender.c` `s_send_lock` (one `send_trap` at a time): created by the new `trap_sender_init()`, which calls `usm_init()` first.
+- **Fix:** `app_main` calls `ESP_ERROR_CHECK(trap_sender_init())` right after `cfg_init()`, before `ui_start()`, `net_start()`, the SNMP agent and the MCP server (the only caller of `trap_send`, via `mcp_tools.c`). A failed creation stops the boot instead of leaving a NULL lock. Both lazy lines are gone; `grep -n 'if (!s_.*lock)' src/` finds nothing.
+- **Salt:** the `s_salt` counter is now seeded and incremented under `s_lock`. It is still seeded at first use, so `esp_random()` normally runs with Wi-Fi up (true RNG); seeding at boot would draw it before the RF is on.
+- **Other mutexes checked (no change):** `config_store.c` `s_mutex` (`cfg_init`), `http_payload.c` `s_lock` and `http_sim.c` `s_routes_lock` (`http_sim_start`) and `spi_lcd.c` `s_done` (binary semaphore, display init) are all created once in an init function. Note: `http_sim_start()` runs after `mcp_server_start()`, so in principle an MCP config commit that reaches `http_sim_apply()` before it would take a NULL `s_routes_lock`; Wi-Fi association takes seconds, so this is not reachable in practice, and it is not a lazy creation.
+- **Host test:** `test_usm` calls `usm_init()` first; its stub mutex aborts on a NULL handle and counts creations (exactly 1 after init and after all tests). 871 checks, 0 failed.
+- **RAM:** static +0 B on all envs. Heap: the two mutexes (about 90 B each with heap overhead) are allocated at boot instead of at the first `send_trap`; they were never freed before either. Image +136 B (C3), +96 B (GEEK), +100 B (Pocket); L2 + L10 together +956 / +848 / +848 B.
+- **Device check (later):** boot log has no `trap_sender_init` error; two MCP clients calling `send_trap` at the same time both succeed.
 
 ## Merge resolutions
 
@@ -106,7 +121,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
 
 | suite | command | result |
 |---|---|---|
-| security | `make -C test/host/snmp all-tests` | pass: test_peek 35,575 / test_v3_limits 18 / test_oid 19 checks, lwip 34 checks, lwip-unpatched: ASan stack-buffer-overflow (required), cfg 27 checks (23 + 4 merge checks), cfg-unfixed: ASan heap-use-after-free (required), usm 868 checks (L2); 0 failed |
+| security | `make -C test/host/snmp all-tests` | pass: test_peek 35,575 / test_v3_limits 18 / test_oid 19 checks, lwip 34 checks, lwip-unpatched: ASan stack-buffer-overflow (required), cfg 27 checks (23 + 4 merge checks), cfg-unfixed: ASan heap-use-after-free (required), usm 871 checks (L2, L10); 0 failed |
 | robustness | `make -C test/host` | pass: json_depth 19, mcp_limits 54 checks, http_sim_path; 0 failed |
 
 `test/host/snmp` writes to `OUT ?= /tmp/emu_snmp_host`, which other worktrees share. Pass `OUT=` to keep it separate.
@@ -131,6 +146,6 @@ Flash one env at a time with this branch (`pio run -e <env> -t upload`; `platfor
 
 ## Before merging to main
 
-- L2 is fixed on this branch; L10 (lazy mutexes) is not done yet. L1, L4, L5, M8, M9 and the M7 password storage are deferred, with reasons above.
+- L2 and L10 are fixed on this branch. L1, L4, L5, M8, M9 and the M7 password storage are deferred, with reasons above.
 - M5 (PSRAM-first) and the `sys_evt` stack change are configuration changes that only a soak on hardware can confirm.
 - Every build rewrites the tracked `dependencies.lock` for its target. It is not committed here; ignoring it or keeping one per target is still open.

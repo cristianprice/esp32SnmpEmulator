@@ -1,7 +1,8 @@
 /* Review L2: every mbedTLS call in src/usm.c fails once (link-time --wrap), ASan/UBSan.
  * For each injected failure the call must return false with zeroed outputs, and the next
  * clean call must derive the key from scratch (nothing was cached) and get it right.
- * Key derivation is checked against RFC 3414 A.3 and an independent one-shot reference. */
+ * Key derivation is checked against RFC 3414 A.3 and an independent one-shot reference.
+ * Review L10: the lock is created by usm_init() only (the stub mutex aborts if it is NULL). */
 #include <stdio.h>
 #include <string.h>
 #include "usm.h"
@@ -272,11 +273,14 @@ static void test_encrypt(void)
 
 int main(void)
 {
+    CHECK(usm_init());
+    CHECK(g_mutexes_created == 1);
     test_kat();
     sweep_localize(USM_AUTH_MD5);
     sweep_localize(USM_AUTH_SHA);
     test_hmac();
     test_encrypt();
+    CHECK(g_mutexes_created == 1);   /* no lazy creation */
     printf("test_usm: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }
