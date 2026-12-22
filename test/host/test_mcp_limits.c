@@ -61,8 +61,60 @@ static void test_body(void)
     CHECK(mcp_recv_body(buf, 0, fake_recv, fake_now, &none) == MCP_BODY_OK && none.calls == 0);
 }
 
+/* ---- M3: batch size ---- */
+
+static cJSON *batch_of(int n)
+{
+    cJSON *b = cJSON_CreateArray();
+    for (int i = 0; i < n; i++) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddStringToObject(m, "jsonrpc", "2.0");
+        cJSON_AddNumberToObject(m, "id", i);
+        cJSON_AddStringToObject(m, "method", "tools/call");
+        cJSON_AddItemToArray(b, m);
+    }
+    return b;
+}
+
+static void test_batch(void)
+{
+    char err[96];
+    cJSON *b;
+    b = batch_of(0);
+    CHECK(mcp_batch_check(b, err, sizeof(err)) == -32600);
+    cJSON_Delete(b);
+    b = batch_of(1);
+    CHECK(mcp_batch_check(b, err, sizeof(err)) == 0);
+    cJSON_Delete(b);
+    b = batch_of(MCP_MAX_BATCH);
+    CHECK(mcp_batch_check(b, err, sizeof(err)) == 0);
+    cJSON_Delete(b);
+    b = batch_of(MCP_MAX_BATCH + 1);
+    err[0] = 0;
+    CHECK(mcp_batch_check(b, err, sizeof(err)) == -32600 && strstr(err, "21"));
+    cJSON_Delete(b);
+    /* the review's attack: hundreds of save_config calls in one 16 KB body */
+    const char *one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"save_config\"}},";
+    size_t per = strlen(one);
+    int count = (int)(16384 / per);
+    char *body = malloc(16384 + 2);
+    size_t pos = 0;
+    body[pos++] = '[';
+    for (int i = 0; i < count - 1; i++, pos += per) memcpy(body + pos, one, per);
+    memcpy(body + pos, one, per - 1);   /* last without the comma */
+    pos += per - 1;
+    body[pos++] = ']';
+    body[pos] = 0;
+    b = cJSON_Parse(body);
+    CHECK(b && cJSON_GetArraySize(b) == count && count > 100);
+    CHECK(mcp_batch_check(b, err, sizeof(err)) == -32600);
+    cJSON_Delete(b);
+    free(body);
+}
+
 int main(void)
 {
     test_body();
+    test_batch();
     return check_report("mcp_limits");
 }

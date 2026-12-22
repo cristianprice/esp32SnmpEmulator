@@ -463,6 +463,13 @@ static cJSON *t_update_config(const cJSON *a, char *err, size_t n)
 
 static cJSON *t_save_config(const cJSON *a, char *err, size_t n)
 {
+    /* Nothing to write when RAM already equals the file it was loaded from or saved to. A
+     * device running on built-in defaults (source "defaults") always writes, so a bad file
+     * can be replaced (M3). */
+    cfg_lock();
+    bool same = !cfg_dirty() && !strcmp(cfg_source(), "flash");
+    cfg_unlock();
+    if (same) return msg("no unsaved changes; flash not rewritten");
     return cfg_save(err, n) == ESP_OK ? msg("config written to flash") : NULL;
 }
 
@@ -1099,6 +1106,7 @@ typedef struct {
     const char *schema;
     tool_fn fn;
     bool mutating;
+    bool flash;      /* writes flash: at most one such call per HTTP request (M3) */
 } tool_t;
 
 static const tool_t s_tools[] = {
@@ -1107,7 +1115,7 @@ static const tool_t s_tools[] = {
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\",\"http_sim\"]}}}", t_get_config, false},
     {"update_config", "Apply an RFC 7396 JSON merge patch to the config (whole config or one section). Validated before it is applied; RAM only until save_config. Masked passwords (********) keep their current value.",
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true},
-    {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true},
+    {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true, true},
     {"reload_config", "Discard unsaved RAM changes and reload the config from flash.", S_EMPTY, t_reload_config, true},
     {"factory_reset", "Load the built-in default config into RAM (flash is unchanged until save_config).", S_EMPTY, t_factory_reset, true},
 
@@ -1126,15 +1134,15 @@ static const tool_t s_tools[] = {
     {"append_http_payload", "Write up to 4096 base64-encoded bytes at the returned offset.",
      "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},"
      "\"base64\":{\"type\":\"string\"}},\"required\":[\"id\",\"offset\",\"base64\"]}", http_payload_append, true},
-    {"finish_http_payload", "Publish the complete upload. Its ID can now be assigned to a route.", S_ID, http_payload_finish, true},
+    {"finish_http_payload", "Publish the complete upload. Its ID can now be assigned to a route.", S_ID, http_payload_finish, true, true},
     {"abort_http_payload", "Discard the active unfinished upload.", S_ID, http_payload_abort, true},
     {"list_http_payloads", "List published LittleFS payload IDs, sizes and remaining payload capacity.", S_EMPTY, http_payload_list, false},
-    {"remove_http_payload", "Delete a payload not used by a live or saved route.", S_ID, http_payload_remove, true},
+    {"remove_http_payload", "Delete a payload not used by a live or saved route.", S_ID, http_payload_remove, true, true},
     {"get_http_tls", "Read the HTTPS identity fingerprint, expiry and optional public certificate (never the private key).",
      "{\"type\":\"object\",\"properties\":{\"include_pem\":{\"type\":\"boolean\"}}}", http_tls_get, false},
     {"generate_http_tls", "Generate and save a self-signed ECDSA identity while HTTPS is disabled; supply Unix time if the device clock is unset.",
      "{\"type\":\"object\",\"properties\":{\"hostname\":{\"type\":\"string\"},\"unix_time\":{\"type\":\"integer\"},"
-     "\"replace\":{\"type\":\"boolean\"}}}", http_tls_generate, true},
+     "\"replace\":{\"type\":\"boolean\"}}}", http_tls_generate, true, true},
     {"arm_http_tls_usb", "Accept a certificate and private key via local USB for 60 seconds; HTTPS must be disabled.",
      S_REPLACE, http_tls_arm_usb, true},
 
@@ -1201,7 +1209,7 @@ static const tool_t s_tools[] = {
 
     {"get_wifi", "WiFi state: mode (STA/hotspot), SSID, IP, RSSI, hostname.", S_EMPTY, t_get_wifi, false},
     {"set_wifi", "Store new WiFi credentials (NVS) and connect. Falls back to the hotspot on failure. wait_s>0 blocks until connected/failed.",
-     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":60}},\"required\":[\"ssid\"]}", t_set_wifi, true},
+     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":60}},\"required\":[\"ssid\"]}", t_set_wifi, true, true},
     {"reboot", "Restart the device in 1 s (unsaved RAM config is lost).", S_EMPTY, t_reboot, true},
 };
 #define TOOLS_N (sizeof(s_tools) / sizeof(s_tools[0]))
@@ -1233,6 +1241,11 @@ cJSON *mcp_tools_list(void)
     return arr;
 }
 
+/* Flash-writing tool calls in the current HTTP request (MCP runs on one httpd task). */
+static int s_flash_calls;
+
+void mcp_tools_request_begin(void) { s_flash_calls = 0; }
+
 cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
 {
     static cJSON *empty;
@@ -1246,6 +1259,9 @@ cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
     }
     int64_t t0 = esp_timer_get_time();
     if (!t) snprintf(err, sizeof(err), "unknown tool '%s'", name ? name : "");
+    else if (t->flash && s_flash_calls++ > 0)
+        snprintf(err, sizeof(err), "%s writes flash and another flash-writing tool already ran in this request "
+                 "(save_config, set_wifi, generate_http_tls, finish/remove_http_payload); send it in a separate request", name);
     else r = t->fn(args, err, sizeof(err));
     int ms = (int)((esp_timer_get_time() - t0) / 1000);
     *is_error = (r == NULL);

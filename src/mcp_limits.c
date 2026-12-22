@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "mcp_limits.h"
 
 int64_t mcp_io_deadline_us(int64_t now_us, size_t len)
@@ -17,4 +18,18 @@ mcp_body_t mcp_recv_body(char *buf, size_t len, mcp_recv_fn recv, mcp_now_fn now
         got += (size_t)r;
     }
     return MCP_BODY_OK;
+}
+
+int mcp_batch_check(const cJSON *batch, char *err, size_t n)
+{
+    int count = cJSON_GetArraySize(batch);
+    if (count == 0) {
+        snprintf(err, n, "invalid request: empty batch");
+        return -32600;
+    }
+    if (count > MCP_MAX_BATCH) {
+        snprintf(err, n, "invalid request: batch of %d messages (at most %d per request)", count, MCP_MAX_BATCH);
+        return -32600;
+    }
+    return 0;
 }

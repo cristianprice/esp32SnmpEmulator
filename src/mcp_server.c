@@ -184,6 +184,17 @@ static esp_err_t mcp_post(httpd_req_t *req)
         return send_json(req, rpc_error(NULL, -32700, "parse error"));
     }
 
+    /* Batches are capped before anything runs, and at most one flash-writing tool runs per
+     * request, so one 16 KB body cannot become hundreds of flash rewrites (M3). */
+    char berr[96];
+    int bcode = cJSON_IsArray(in) ? mcp_batch_check(in, berr, sizeof(berr)) : 0;
+    if (bcode) {
+        cJSON_Delete(in);
+        ESP_LOGW(TAG, "%s", berr);
+        return send_json(req, rpc_error(NULL, bcode, berr));
+    }
+    mcp_tools_request_begin();
+
     bool initialized = false;
     cJSON *out = NULL;
     if (cJSON_IsArray(in)) {

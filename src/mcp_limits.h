@@ -22,3 +22,8 @@ typedef enum { MCP_BODY_OK, MCP_BODY_CLOSED, MCP_BODY_DEADLINE } mcp_body_t;
  * which is checked before every receive; a client that trickles bytes is cut off as well.
  * Worst case hold: deadline + one socket receive timeout. */
 mcp_body_t mcp_recv_body(char *buf, size_t len, mcp_recv_fn recv, mcp_now_fn now, void *ctx);
+
+/* JSON-RPC batch: at most this many messages, checked before any of them runs (M3, lesson 6). */
+#define MCP_MAX_BATCH 20
+/* 0 when the batch may run, else the JSON-RPC error code (-32600) with a message in err. */
+int mcp_batch_check(const cJSON *batch, char *err, size_t n);
