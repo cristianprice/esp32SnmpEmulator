@@ -5,9 +5,12 @@
 
 /* ---------- OID helpers ---------- */
 
+/* A full OID: at least two arcs, the first 0..2 and, under 0 and 1, the second 0..39 (X.690:
+ * the first two arcs share one sub-identifier, 40 * first + second). */
 bool oid_parse(const char *str, snmp_oid_t *out)
 {
-    return oid_parse_suffix(str, out) && out->len >= 2;
+    return oid_parse_suffix(str, out) && out->len >= 2 && out->v[0] <= 2 && (out->v[0] == 2 || out->v[1] <= 39) &&
+           out->v[1] <= 0xFFFFFFFFu - 80;
 }
 
 bool oid_parse_suffix(const char *str, snmp_oid_t *out)
@@ -18,9 +21,14 @@ bool oid_parse_suffix(const char *str, snmp_oid_t *out)
     if (*p == '.') p++;
     while (*p) {
         if (*p < '0' || *p > '9') return false;
-        char *end;
-        unsigned long v = strtoul(p, &end, 10);
-        if (end == p || v > 0xFFFFFFFFUL) return false;
+        /* lesson 32: arcs over 32 bits are refused. strtoul() saturates at ULONG_MAX, which is
+         * 2^32 - 1 on the ESP32, so "4294967296" used to be accepted as 4294967295. */
+        uint64_t v = 0;
+        const char *end = p;
+        while (*end >= '0' && *end <= '9') {
+            v = v * 10 + (uint64_t)(*end++ - '0');
+            if (v > 0xFFFFFFFFull) return false;
+        }
         if (!oid_append(out, (uint32_t)v)) return false;
         p = end;
         if (*p == '.') {
@@ -191,6 +199,10 @@ void ber_put_oid(ber_w_t *w, const snmp_oid_t *oid)
         /* encode 0.0 for empty/short oids */
         ber_put_tl(w, ASN_OID, 1);
         put_byte(w, oid->len ? (uint8_t)(oid->v[0] * 40) : 0);
+        return;
+    }
+    if (oid->v[0] > 2 || (oid->v[0] < 2 && oid->v[1] > 39) || oid->v[1] > 0xFFFFFFFFu - 80) {
+        w->overflow = true;   /* not encodable as BER (lesson 32): the message is refused */
         return;
     }
     uint32_t first = oid->v[0] * 40 + oid->v[1];

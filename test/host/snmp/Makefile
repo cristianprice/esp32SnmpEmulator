@@ -3,6 +3,7 @@
 #   make test            unit tests of the portable agent code (ASan/UBSan):
 #                        test_peek: malformed-frame corpus through the pre-parse (review H1)
 #                        test_v3_limits: engine ID + user name limits (review H6)
+#                        test_oid: OID arcs over 32 bits and invalid first arcs (lesson 32)
 #   make cfg             config tree + MIB view swap with every mib.c allocation failed once
 #                        (review H5); make cfg-unfixed: the same against main, ASan must
 #                        report the use-after-free
@@ -43,9 +44,13 @@ $(OUT)/cJSON.o: $(CJSON)/cJSON.c | $(OUT)
 $(OUT)/test_v3_limits: test_v3_limits.c $(SRC)/v3_limits.c $(SRC)/v3_limits.h $(OUT)/cJSON.o | $(OUT)
 	$(CC) $(CFLAGS) -I$(CJSON) test_v3_limits.c $(SRC)/v3_limits.c $(OUT)/cJSON.o -o $@
 
-test: $(OUT)/test_peek $(OUT)/test_v3_limits
+$(OUT)/test_oid: test_oid.c $(SRC)/ber.c $(SRC)/ber.h $(SRC)/snmp_types.h | $(OUT)
+	$(CC) $(CFLAGS) test_oid.c $(SRC)/ber.c -o $@
+
+test: $(OUT)/test_peek $(OUT)/test_v3_limits $(OUT)/test_oid
 	$(OUT)/test_peek
 	$(OUT)/test_v3_limits
+	$(OUT)/test_oid
 
 $(OUT)/snmp_peek.o: $(SRC)/snmp_peek.c $(SRC)/snmp_peek.h | $(OUT)
 	$(CC) $(CFLAGS) -c $(SRC)/snmp_peek.c -o $@
