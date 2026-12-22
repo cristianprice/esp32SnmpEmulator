@@ -1,5 +1,8 @@
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include "mcp_server.h"
 #include "mcp_tools.h"
 #include "config_store.h"
@@ -133,13 +136,37 @@ static cJSON *handle(const cJSON *req, bool *initialized)
     return rpc_error(id, -32601, "method not found");
 }
 
+/* Whole-response send deadline (lesson 2 / L7). httpd_resp_send only fails when a single
+ * send() makes no progress for send_wait_timeout, so a reader that drains a few bytes every
+ * few seconds could hold the only MCP task for minutes on a large get_config. The session's
+ * send function is overridden with one that fails once the deadline has passed; httpd then
+ * closes the socket. INT64_MAX between responses leaves httpd's own error replies unbounded,
+ * as before. Only the MCP httpd task touches s_send_deadline. */
+static int64_t s_send_deadline = INT64_MAX;
+
+static int deadline_send(httpd_handle_t hd, int sockfd, const char *buf, size_t len, int flags)
+{
+    (void)hd;
+    if (esp_timer_get_time() > s_send_deadline) {
+        ESP_LOGW(TAG, "response not drained in time; closing");
+        return HTTPD_SOCK_ERR_FAIL;
+    }
+    int r = send(sockfd, buf, len, flags);
+    if (r >= 0) return r;
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? HTTPD_SOCK_ERR_TIMEOUT : HTTPD_SOCK_ERR_FAIL;
+}
+
 static esp_err_t send_json(httpd_req_t *req, cJSON *body)
 {
     char *s = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!s) return httpd_resp_send_500(req);
+    size_t len = strlen(s);
     httpd_resp_set_type(req, "application/json");
-    esp_err_t e = httpd_resp_send(req, s, HTTPD_RESP_USE_STRLEN);
+    httpd_sess_set_send_override(req->handle, httpd_req_to_sockfd(req), deadline_send);
+    s_send_deadline = mcp_io_deadline_us(esp_timer_get_time(), len);
+    esp_err_t e = httpd_resp_send(req, s, len);
+    s_send_deadline = INT64_MAX;
     cJSON_free(s);
     return e;
 }
