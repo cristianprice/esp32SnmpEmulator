@@ -402,10 +402,25 @@ cJSON *net_status_json(void)
     return o;
 }
 
+/* RFC 1123 label: what mDNS and DHCP can carry, and what fits s_st.hostname and NVS reload (L8). */
+static bool valid_hostname(const char *h)
+{
+    size_t l = strlen(h);
+    if (l < 1 || l > sizeof(s_st.hostname) - 1 || h[0] == '-' || h[l - 1] == '-') return false;
+    for (const char *p = h; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-')) return false;
+    }
+    return true;
+}
+
 bool net_set_wifi(const char *ssid, const char *pass, const char *hostname, int wait_s, char *err, size_t n)
 {
     if (!ssid || !*ssid || strlen(ssid) > 32) { snprintf(err, n, "ssid: 1..32 chars"); return false; }
     if (pass && *pass && (strlen(pass) < 8 || strlen(pass) > 63)) { snprintf(err, n, "password: 8..63 chars (or empty for open)"); return false; }
+    if (hostname && *hostname && !valid_hostname(hostname)) {
+        snprintf(err, n, "hostname: 1..%u letters, digits or '-', not starting or ending with '-'", (unsigned)(sizeof(s_st.hostname) - 1));
+        return false;
+    }
 
     wifi_config_t sta = {0};
     strlcpy((char *)sta.sta.ssid, ssid, sizeof(sta.sta.ssid));
@@ -423,7 +438,7 @@ bool net_set_wifi(const char *ssid, const char *pass, const char *hostname, int 
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (e != ESP_OK) { snprintf(err, n, "esp_wifi_set_config: %s", esp_err_to_name(e)); return false; }
 
-    if (hostname && *hostname) {
+    if (hostname && *hostname && strcmp(hostname, s_st.hostname)) {   /* unchanged: skip the NVS write */
         nvs_handle_t h;
         if (nvs_open("netcfg", NVS_READWRITE, &h) == ESP_OK) {
             nvs_set_str(h, "hostname", hostname);

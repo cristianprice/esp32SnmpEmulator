@@ -15,6 +15,10 @@
 
 static const char *TAG = "mib";
 
+/* every value buffer handed to lwIP's get_value (ent_get_value, mib_read) must hold its largest
+ * value (review H4); raise MIBV_MAX_LEN together with SNMP_MAX_OCTET_STRING_LEN/OBJ_ID_LEN */
+_Static_assert(MIBV_MAX_LEN >= SNMP_MAX_VALUE_SIZE, "MIBV_MAX_LEN must be >= lwIP SNMP_MAX_VALUE_SIZE");
+
 #define MAX_SCALARS   128
 #define MAX_TABLES    16
 #define MAX_COLUMNS   24
@@ -47,7 +51,9 @@ static const snmp_oid_t MIB2_PREFIX = { .len = 6, .v = {1, 3, 6, 1, 2, 1} };
 static bool in_mib2(const snmp_oid_t *o) { return oid_is_prefix(&MIB2_PREFIX, o); }
 
 static mib_view_t *s_view;
-static u32_t s_base[SNMP_MAX_OID_LEN];
+/* enterprise MIB base; the default until the first view is installed, never empty (an empty
+ * base would make the MIB match every OID) */
+static u32_t s_base[SNMP_MAX_OID_LEN] = {1, 3, 6, 1, 4, 1, 99999};
 
 /* ---------- view building ---------- */
 
@@ -495,7 +501,7 @@ static const struct snmp_leaf_node s_ent_node = {
     .get_next_instance = ent_get_next_instance,
 };
 
-static struct snmp_mib s_ent_mib = { .base_oid = s_base, .base_oid_len = 0, .root_node = &s_ent_node.node };
+static struct snmp_mib s_ent_mib = { .base_oid = s_base, .base_oid_len = 7, .root_node = &s_ent_node.node };
 
 const struct snmp_mib *mib_enterprise(void) { return &s_ent_mib; }
 
@@ -643,22 +649,19 @@ const struct snmp_mib *mib_mib2(void) { return &s_mib2_mib; }
 
 int mib_instance_count(void) { return s_view ? s_view->n : 0; }
 
-void mib_apply(void)
+/* Review H5: the view holds pointers into the config tree, so it is built from the candidate
+ * tree before that tree is installed (config_store.c) and swapped together with it. A failed
+ * build rejects the change and leaves the old tree and view untouched. Lock held. */
+mib_view_t *mib_install(mib_view_t *v)
 {
-    char err[160];
-    mib_view_t *v = NULL;
-    cfg_lock();
-    if (!mib_build(cfg_root(), &v, err, sizeof(err))) {
-        ESP_LOGE(TAG, "MIB rebuild failed: %s", err);
-        cfg_unlock();
-        return;
-    }
-    mib_view_free(s_view);
+    mib_view_t *old = s_view;
     s_view = v;
-    memcpy(s_base, v->base.v, v->base.len * 4u);
-    s_ent_mib.base_oid_len = v->base.len;
-    cfg_unlock();
-    ESP_LOGI(TAG, "enterprise MIB: %d instances", v->n);
+    if (v) {
+        memcpy(s_base, v->base.v, v->base.len * 4u);
+        s_ent_mib.base_oid_len = v->base.len;
+        ESP_LOGI(TAG, "enterprise MIB: %d instances", v->n);
+    }
+    return old;
 }
 
 /* ---------- refs / access for MCP + traps ---------- */
@@ -753,12 +756,13 @@ bool mib_resolve_ref(const char *ref, snmp_oid_t *oid, char *err, size_t n)
     return true;
 }
 
-static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t *buf, uint16_t *len)
+static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     bool ok = false;
-    if ((ni->access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni->get_value) {
+    /* get_value has no size argument and may write SNMP_MAX_VALUE_SIZE bytes (review H4) */
+    if ((ni->access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni->get_value && cap >= SNMP_MAX_VALUE_SIZE) {
         s16_t l = ni->get_value(ni, buf);
-        if (l >= 0) {
+        if (l >= 0 && (size_t)(l & ~SNMP_GET_VALUE_RAW_DATA) <= cap) {
             *len = (uint16_t)(l & ~SNMP_GET_VALUE_RAW_DATA);
             *type = ni->asn1_type;
             ok = true;
@@ -768,18 +772,18 @@ static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t 
     return ok;
 }
 
-bool mib_read(const snmp_oid_t *oid, uint8_t *type, uint8_t *buf, uint16_t *len)
+bool mib_read(const snmp_oid_t *oid, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     struct snmp_node_instance ni;
     memset(&ni, 0, sizeof(ni));
     cfg_lock();
     bool ok = snmp_get_node_instance_from_oid(oid->v, oid->len, &ni) == SNMP_ERR_NOERROR &&
-              read_instance(&ni, type, buf, len);
+              read_instance(&ni, type, buf, cap, len);
     cfg_unlock();
     return ok;
 }
 
-bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8_t *buf, uint16_t *len)
+bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     struct snmp_obj_id cur;
     snmp_oid_assign(&cur, oid->v, oid->len);
@@ -790,7 +794,7 @@ bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8
         struct snmp_obj_id found;
         memset(&ni, 0, sizeof(ni));
         if (snmp_get_next_node_instance_from_oid(cur.id, cur.len, NULL, NULL, &found, &ni) != SNMP_ERR_NOERROR) break;
-        ok = read_instance(&ni, type, buf, len);
+        ok = read_instance(&ni, type, buf, cap, len);
         next->len = found.len > SNMP_MAX_OID_LEN ? SNMP_MAX_OID_LEN : found.len;
         memcpy(next->v, found.id, next->len * 4u);
         cur = found;

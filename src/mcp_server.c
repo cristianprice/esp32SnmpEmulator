@@ -1,12 +1,20 @@
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include "mcp_server.h"
 #include "mcp_tools.h"
 #include "config_store.h"
 #include "events.h"
 #include "http_payload.h"
+#include "json_depth.h"
+#include "mcp_limits.h"
+#include "socket_budget.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_app_desc.h"
 #include "esp_random.h"
 #include "mdns.h"
 
@@ -98,7 +106,7 @@ static cJSON *handle(const cJSON *req, bool *initialized)
         cJSON_AddBoolToObject(cJSON_AddObjectToObject(caps, "tools"), "listChanged", false);
         cJSON *si = cJSON_AddObjectToObject(r, "serverInfo");
         cJSON_AddStringToObject(si, "name", "esp32SnmpEmulator");
-        cJSON_AddStringToObject(si, "version", "0.1.0");
+        cJSON_AddStringToObject(si, "version", esp_app_get_description()->version);
         cJSON_AddStringToObject(r, "instructions", INSTRUCTIONS);
         *initialized = true;
         ESP_LOGI(TAG, "initialize (protocol %s)", ver);
@@ -130,16 +138,49 @@ static cJSON *handle(const cJSON *req, bool *initialized)
     return rpc_error(id, -32601, "method not found");
 }
 
+/* Whole-response send deadline (lesson 2 / L7). httpd_resp_send only fails when a single
+ * send() makes no progress for send_wait_timeout, so a reader that drains a few bytes every
+ * few seconds could hold the only MCP task for minutes on a large get_config. The session's
+ * send function is overridden with one that fails once the deadline has passed; httpd then
+ * closes the socket. INT64_MAX between responses leaves httpd's own error replies unbounded,
+ * as before. Only the MCP httpd task touches s_send_deadline. */
+static int64_t s_send_deadline = INT64_MAX;
+
+static int deadline_send(httpd_handle_t hd, int sockfd, const char *buf, size_t len, int flags)
+{
+    (void)hd;
+    if (esp_timer_get_time() > s_send_deadline) {
+        ESP_LOGW(TAG, "response not drained in time; closing");
+        return HTTPD_SOCK_ERR_FAIL;
+    }
+    int r = send(sockfd, buf, len, flags);
+    if (r >= 0) return r;
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? HTTPD_SOCK_ERR_TIMEOUT : HTTPD_SOCK_ERR_FAIL;
+}
+
 static esp_err_t send_json(httpd_req_t *req, cJSON *body)
 {
     char *s = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!s) return httpd_resp_send_500(req);
+    size_t len = strlen(s);
     httpd_resp_set_type(req, "application/json");
-    esp_err_t e = httpd_resp_send(req, s, HTTPD_RESP_USE_STRLEN);
+    httpd_sess_set_send_override(req->handle, httpd_req_to_sockfd(req), deadline_send);
+    s_send_deadline = mcp_io_deadline_us(esp_timer_get_time(), len);
+    esp_err_t e = httpd_resp_send(req, s, len);
+    s_send_deadline = INT64_MAX;
     cJSON_free(s);
     return e;
 }
+
+static int body_recv(void *ctx, char *buf, size_t n)
+{
+    int r = httpd_req_recv(ctx, buf, n);
+    if (r == HTTPD_SOCK_ERR_TIMEOUT) return MCP_RECV_TIMEOUT;
+    return r > 0 ? r : 0;   /* HTTPD_SOCK_ERR_FAIL (-1) etc.: the peer is gone, stop at once */
+}
+
+static int64_t now_us(void) { return esp_timer_get_time(); }
 
 static esp_err_t mcp_post(httpd_req_t *req)
 {
@@ -150,20 +191,39 @@ static esp_err_t mcp_post(httpd_req_t *req)
     char *buf = req->content_len >= HTTP_PAYLOAD_CHUNK ?
                 http_buffer_alloc(req->content_len + 1) : malloc(req->content_len + 1);
     if (!buf) return httpd_resp_send_500(req);
-    size_t got = 0;
-    while (got < req->content_len) {
-        int r = httpd_req_recv(req, buf + got, req->content_len - got);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (r <= 0) { free(buf); return ESP_FAIL; }
-        got += r;
+    /* Overall body deadline: a client that sends nothing, or one byte per socket timeout,
+     * must not hold the only MCP task (H3). ESP_FAIL closes the socket. */
+    size_t got = req->content_len;
+    mcp_body_t body = mcp_recv_body(buf, got, body_recv, now_us, req);
+    if (body != MCP_BODY_OK) {
+        if (body == MCP_BODY_DEADLINE) ESP_LOGW(TAG, "request body not received in time; closing");
+        free(buf);
+        return ESP_FAIL;
     }
     buf[got] = 0;
+    /* cJSON recursion on a deeply nested body would overflow this task's stack (H2). */
+    if (json_too_deep(buf, got, JSON_MAX_DEPTH)) {
+        free(buf);
+        ESP_LOGW(TAG, "JSON-RPC body nested deeper than %d", JSON_MAX_DEPTH);
+        return send_json(req, rpc_error(NULL, -32700, "parse error: JSON nested too deeply"));
+    }
     cJSON *in = cJSON_Parse(buf);
     free(buf);
     if (!in) {
         ESP_LOGW(TAG, "malformed JSON-RPC body");
         return send_json(req, rpc_error(NULL, -32700, "parse error"));
     }
+
+    /* Batches are capped before anything runs, and at most one flash-writing tool runs per
+     * request, so one 16 KB body cannot become hundreds of flash rewrites (M3). */
+    char berr[96];
+    int bcode = cJSON_IsArray(in) ? mcp_batch_check(in, berr, sizeof(berr)) : 0;
+    if (bcode) {
+        cJSON_Delete(in);
+        ESP_LOGW(TAG, "%s", berr);
+        return send_json(req, rpc_error(NULL, bcode, berr));
+    }
+    mcp_tools_request_begin();
 
     bool initialized = false;
     cJSON *out = NULL;
@@ -224,7 +284,7 @@ void mcp_server_start(void)
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
     c.server_port = port;
     c.stack_size = 12288;
-    c.max_open_sockets = 4;
+    c.max_open_sockets = SOCK_MCP_CLIENTS;   /* counted in socket_budget.h */
     c.lru_purge_enable = true;
     c.recv_wait_timeout = 10;
     c.send_wait_timeout = 10;

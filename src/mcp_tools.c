@@ -13,10 +13,13 @@
 #include "http_payload.h"
 #include "http_sim.h"
 #include "http_tls.h"
+#include "mcp_limits.h"
+#include "sys_health.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_idf_version.h"
+#include "esp_app_desc.h"
 
 static const char *TAG = "mcp";
 
@@ -320,7 +323,7 @@ static cJSON *snapshot(const snmp_oid_t *obj, char *err, size_t n)
     snmp_oid_t cur = *obj, next;
     uint8_t type;
     uint16_t len;
-    while (buf && count < SNAP_MAX && mib_read_next(&cur, &next, &type, buf, &len)) {
+    while (buf && count < SNAP_MAX && mib_read_next(&cur, &next, &type, buf, MIBV_MAX_LEN, &len)) {
         if (!oid_is_prefix(obj, &next)) break;
         cur = next;
         count++;
@@ -416,11 +419,15 @@ static cJSON *snapshot(const snmp_oid_t *obj, char *err, size_t n)
 static cJSON *t_get_status(const cJSON *a, char *err, size_t n)
 {
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "firmware", "esp32SnmpEmulator 0.1.0");
+    char fw[64];
+    snprintf(fw, sizeof(fw), "esp32SnmpEmulator %s", esp_app_get_description()->version);
+    cJSON_AddStringToObject(o, "firmware", fw);
     cJSON_AddStringToObject(o, "idf", esp_get_idf_version());
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(o, "heap_free", esp_get_free_heap_size());
     cJSON_AddNumberToObject(o, "heap_min", esp_get_minimum_free_heap_size());
+    cJSON_AddItemToObject(o, "heap_internal", sys_health_heap_json());
+    cJSON_AddItemToObject(o, "tasks", sys_health_tasks_json());
     cJSON_AddItemToObject(o, "network", net_status_json());
     cJSON_AddItemToObject(o, "snmp", snmp_agent_stats_json());
     cJSON_AddItemToObject(o, "traps", trap_stats_json());
@@ -463,6 +470,13 @@ static cJSON *t_update_config(const cJSON *a, char *err, size_t n)
 
 static cJSON *t_save_config(const cJSON *a, char *err, size_t n)
 {
+    /* Nothing to write when RAM already equals the file it was loaded from or saved to. A
+     * device running on built-in defaults (source "defaults") always writes, so a bad file
+     * can be replaced (M3). */
+    cfg_lock();
+    bool same = !cfg_dirty() && !strcmp(cfg_source(), "flash");
+    cfg_unlock();
+    if (same) return msg("no unsaved changes; flash not rewritten");
     return cfg_save(err, n) == ESP_OK ? msg("config written to flash") : NULL;
 }
 
@@ -784,7 +798,7 @@ static cJSON *t_get_value(const cJSON *a, char *err, size_t n)
     uint8_t *buf = malloc(MIBV_MAX_LEN), type;
     uint16_t len;
     cJSON *r = NULL;
-    if (buf && mib_read(&oid, &type, buf, &len)) r = value_json(&oid, type, buf, len);
+    if (buf && mib_read(&oid, &type, buf, MIBV_MAX_LEN, &len)) r = value_json(&oid, type, buf, len);
     else snprintf(err, n, "no such instance");
     free(buf);
     return r;
@@ -818,7 +832,7 @@ static cJSON *t_set_value(const cJSON *a, char *err, size_t n)
     }
     uint8_t *buf = malloc(MIBV_MAX_LEN), type;
     uint16_t len;
-    cJSON *r = (buf && mib_read(&oid, &type, buf, &len)) ? value_json(&oid, type, buf, len) : cJSON_CreateObject();
+    cJSON *r = (buf && mib_read(&oid, &type, buf, MIBV_MAX_LEN, &len)) ? value_json(&oid, type, buf, len) : cJSON_CreateObject();
     free(buf);
     if (snap) cJSON_AddItemToObject(r, "auto_override", snap);
     cJSON_AddStringToObject(r, "note", "RAM only; call save_config to persist");
@@ -846,7 +860,7 @@ static cJSON *t_walk(const cJSON *a, char *err, size_t n)
     snmp_oid_t cur = root, next;
     int cnt = 0;
     bool more = false;
-    while (buf && mib_read_next(&cur, &next, &type, buf, &len) && oid_is_prefix(&root, &next)) {
+    while (buf && mib_read_next(&cur, &next, &type, buf, MIBV_MAX_LEN, &len) && oid_is_prefix(&root, &next)) {
         if (cnt == max) { more = true; break; }
         cJSON_AddItemToArray(items, value_json(&next, type, buf, len));
         cur = next;
@@ -930,6 +944,15 @@ static cJSON *t_restore_mib2(const cJSON *a, char *err, size_t n)
 
 static cJSON *t_send_trap(const cJSON *a, char *err, size_t n)
 {
+    /* send_trap runs on the only MCP task; refuse calls whose worst case (every inform timing
+     * out) would block MCP for longer than the budget (M1). */
+    int64_t worst = mcp_trap_budget_ms(a);
+    if (worst > MCP_TOOL_BUDGET_MS) {
+        snprintf(err, n, "worst case %lld s (receivers x attempts x timeout_ms, plus name lookups) exceeds the %d s "
+                 "per-call limit; use fewer receivers or retries, a smaller timeout_ms, or IP addresses",
+                 (long long)((worst + 999) / 1000), MCP_TOOL_BUDGET_MS / 1000);
+        return NULL;
+    }
     return trap_send(a, err, n);
 }
 
@@ -1059,7 +1082,8 @@ static cJSON *t_set_wifi(const cJSON *a, char *err, size_t n)
     if (!ssid || !*ssid) { snprintf(err, n, "'ssid' required"); return NULL; }
     const cJSON *w = cJSON_GetObjectItemCaseSensitive(a, "wait_s");
     int wait = cJSON_IsNumber(w) ? w->valueint : 0;
-    if (wait < 0 || wait > 60) wait = 0;
+    if (wait < 0) wait = 0;
+    if (wait > MCP_WIFI_WAIT_MAX_S) wait = MCP_WIFI_WAIT_MAX_S;   /* blocks the MCP task (M1) */
     if (!net_set_wifi(ssid, astr(a, "password") ? astr(a, "password") : "", astr(a, "hostname"), wait, err, n)) return NULL;
     return wait ? msg("connected to '%s'", ssid)
                 : msg("credentials stored; connecting to '%s' (falls back to hotspot if it fails). "
@@ -1099,15 +1123,17 @@ typedef struct {
     const char *schema;
     tool_fn fn;
     bool mutating;
+    bool flash;      /* writes flash: at most one such call per HTTP request (M3) */
+    bool cfg_tx;     /* copy -> edit -> commit of the config tree, run under cfg_lock (L3) */
 } tool_t;
 
 static const tool_t s_tools[] = {
-    {"get_status", "Device status: uptime, heap, network, SNMP counters, trap counters, config source and unsaved-changes flag.", S_EMPTY, t_get_status, false},
+    {"get_status", "Device status: uptime, heap (internal RAM free/minimum/largest block), task stack high-water marks (stack_free_min in bytes; low = under 1 KB), network, SNMP counters, trap counters, config source and unsaved-changes flag.", S_EMPTY, t_get_status, false},
     {"get_config", "Return the RAM configuration (or one section). v3 passwords are masked as ********.",
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\",\"http_sim\"]}}}", t_get_config, false},
     {"update_config", "Apply an RFC 7396 JSON merge patch to the config (whole config or one section). Validated before it is applied; RAM only until save_config. Masked passwords (********) keep their current value.",
-     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true},
-    {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true},
+     "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\"}},\"required\":[\"patch\"]}", t_update_config, true, false, true},
+    {"save_config", "Persist the RAM configuration to flash. This is the ONLY operation that writes the config file.", S_EMPTY, t_save_config, true, true},
     {"reload_config", "Discard unsaved RAM changes and reload the config from flash.", S_EMPTY, t_reload_config, true},
     {"factory_reset", "Load the built-in default config into RAM (flash is unchanged until save_config).", S_EMPTY, t_factory_reset, true},
 
@@ -1126,36 +1152,36 @@ static const tool_t s_tools[] = {
     {"append_http_payload", "Write up to 4096 base64-encoded bytes at the returned offset.",
      "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},"
      "\"base64\":{\"type\":\"string\"}},\"required\":[\"id\",\"offset\",\"base64\"]}", http_payload_append, true},
-    {"finish_http_payload", "Publish the complete upload. Its ID can now be assigned to a route.", S_ID, http_payload_finish, true},
+    {"finish_http_payload", "Publish the complete upload. Its ID can now be assigned to a route.", S_ID, http_payload_finish, true, true},
     {"abort_http_payload", "Discard the active unfinished upload.", S_ID, http_payload_abort, true},
     {"list_http_payloads", "List published LittleFS payload IDs, sizes and remaining payload capacity.", S_EMPTY, http_payload_list, false},
-    {"remove_http_payload", "Delete a payload not used by a live or saved route.", S_ID, http_payload_remove, true},
+    {"remove_http_payload", "Delete a payload not used by a live or saved route.", S_ID, http_payload_remove, true, true},
     {"get_http_tls", "Read the HTTPS identity fingerprint, expiry and optional public certificate (never the private key).",
      "{\"type\":\"object\",\"properties\":{\"include_pem\":{\"type\":\"boolean\"}}}", http_tls_get, false},
     {"generate_http_tls", "Generate and save a self-signed ECDSA identity while HTTPS is disabled; supply Unix time if the device clock is unset.",
      "{\"type\":\"object\",\"properties\":{\"hostname\":{\"type\":\"string\"},\"unix_time\":{\"type\":\"integer\"},"
-     "\"replace\":{\"type\":\"boolean\"}}}", http_tls_generate, true},
+     "\"replace\":{\"type\":\"boolean\"}}}", http_tls_generate, true, true},
     {"arm_http_tls_usb", "Accept a certificate and private key via local USB for 60 seconds; HTTPS must be disabled.",
      S_REPLACE, http_tls_arm_usb, true},
 
     {"list_scalars", "List configured scalars (enterprise objects and MIB-II overrides) with their current values.", S_KIND, t_list_scalars, false},
     {"add_scalar", "Add a scalar. OID without the trailing .0, under the enterprise OID (or MIB-II to override a live object). Types: " S_TYPES ". access ro|rw (rw = SNMP-writable; MIB-II overrides are always ro).",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]},\"value\":{}},\"required\":[\"name\",\"oid\",\"type\",\"value\"]}", t_add_scalar, true},
-    {"update_scalar", "Change a scalar definition (merge patch on the scalar object). To change only the value prefer set_value.", S_CHANGES, t_update_scalar, true},
-    {"remove_scalar", "Remove a scalar.", S_NAME, t_remove_scalar, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]},\"value\":{}},\"required\":[\"name\",\"oid\",\"type\",\"value\"]}", t_add_scalar, true, false, true},
+    {"update_scalar", "Change a scalar definition (merge patch on the scalar object). To change only the value prefer set_value.", S_CHANGES, t_update_scalar, true, false, true},
+    {"remove_scalar", "Remove a scalar.", S_NAME, t_remove_scalar, true, false, true},
 
     {"list_tables", "List configured tables (name, oid, index, columns, row count).", S_KIND, t_list_tables, false},
     {"get_table", "Full definition and rows (current values) of a configured table.", S_NAME, t_get_table, false},
     {"add_table", "Add a conceptual table: {name, oid (table OID; entry is oid.1), columns:[{id,name,type,access:na|ro|rw}], index:[column names] or raw_index:true (rows carry \"_index\":\"<dotted suffix>\"), rows:[{column:value}]}. Index columns use access na.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"object\"}},\"required\":[\"table\"]}", t_add_table, true},
-    {"update_table", "Change a table definition (merge patch; arrays like columns/rows are replaced as a whole).", S_CHANGES, t_update_table, true},
-    {"remove_table", "Remove a table (removing a MIB-II override restores the live table).", S_NAME, t_remove_table, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"object\"}},\"required\":[\"table\"]}", t_add_table, true, false, true},
+    {"update_table", "Change a table definition (merge patch; arrays like columns/rows are replaced as a whole).", S_CHANGES, t_update_table, true, false, true},
+    {"remove_table", "Remove a table (removing a MIB-II override restores the live table).", S_NAME, t_remove_table, true, false, true},
     {"add_row", "Append a row {column: value} to a table (index columns or _index required).",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"},\"row\":{\"type\":\"object\"}},\"required\":[\"table\",\"row\"]}", t_add_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"},\"row\":{\"type\":\"object\"}},\"required\":[\"table\",\"row\"]}", t_add_row, true, false, true},
     {"update_row", "Merge new column values into the row selected by match.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH ",\"values\":{\"type\":\"object\"}},\"required\":[\"table\",\"match\",\"values\"]}", t_update_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH ",\"values\":{\"type\":\"object\"}},\"required\":[\"table\",\"match\",\"values\"]}", t_update_row, true, false, true},
     {"remove_row", "Remove the row selected by match.",
-     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH "},\"required\":[\"table\",\"match\"]}", t_remove_row, true},
+     "{\"type\":\"object\",\"properties\":{\"table\":{\"type\":\"string\"}," S_MATCH "},\"required\":[\"table\",\"match\"]}", t_remove_row, true, false, true},
 
     {"get_value", "Read any instance as a manager would see it. ref: scalar name, table.column[index] (e.g. portTable.portDescr[2], ifTable.ifDescr[1]) or dotted instance OID.",
      "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"}},\"required\":[\"ref\"]}", t_get_value, false},
@@ -1168,9 +1194,9 @@ static const tool_t s_tools[] = {
     {"override_mib2", "Copy a live MIB-II scalar or table (e.g. ifTable, ipAddrTable, sysServices, or its OID) into the config so it can be edited with set_value/add_row/update_row/remove_row.",
      "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\"}},\"required\":[\"object\"]}", t_override_mib2, true},
     {"restore_mib2", "Remove a MIB-II override so the live lwIP data is served again.",
-     "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\",\"description\":\"name or OID of the override\"}},\"required\":[\"object\"]}", t_restore_mib2, true},
+     "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\",\"description\":\"name or OID of the override\"}},\"required\":[\"object\"]}", t_restore_mib2, true, false, true},
 
-    {"send_trap", "Send an SNMP trap/inform NOW to the given receivers (the device never sends traps on its own). v2c/v3 include sysUpTime.0 and snmpTrapOID.0 automatically; v1 fields are derived per RFC 3584. Varbinds: {ref} reads the current value, {ref|oid, type?, value} sends a literal. v3: user = configured agent user, or give auth/auth_pass/priv/priv_pass inline. Max 50 receivers per call, paced at 10/s.",
+    {"send_trap", "Send an SNMP trap/inform NOW to the given receivers (the device never sends traps on its own). v2c/v3 include sysUpTime.0 and snmpTrapOID.0 automatically; v1 fields are derived per RFC 3584. Varbinds: {ref} reads the current value, {ref|oid, type?, value} sends a literal. v3: user = configured agent user, or give auth/auth_pass/priv/priv_pass inline. Max 50 receivers per call, paced at 10/s. The call is refused when its worst case (every inform timing out on every retry, plus host-name lookups) exceeds 20 s.",
      "{\"type\":\"object\",\"properties\":{"
      "\"oid\":{\"type\":\"string\",\"description\":\"trap OID or coldStart|warmStart|linkDown|linkUp|authenticationFailure\"},"
      "\"varbinds\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"value\":{}}}},"
@@ -1189,19 +1215,19 @@ static const tool_t s_tools[] = {
 
     {"list_communities", "List SNMP v1/v2c communities with their access (ro: GET/GETNEXT/GETBULK, rw: also SET).", S_EMPTY, t_list_communities, false},
     {"add_community", "Create a v1/v2c community. Takes effect immediately (RAM); call save_config to persist.",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"1..32 printable chars\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"],\"default\":\"ro\"}},\"required\":[\"name\"]}", t_add_community, true},
-    {"update_community", "Change a community (merge patch, e.g. {\"access\":\"rw\"} or {\"name\":\"newname\"}).", S_CHANGES, t_update_community, true},
-    {"remove_community", "Delete a v1/v2c community.", S_NAME, t_remove_community, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"1..32 printable chars\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"],\"default\":\"ro\"}},\"required\":[\"name\"]}", t_add_community, true, false, true},
+    {"update_community", "Change a community (merge patch, e.g. {\"access\":\"rw\"} or {\"name\":\"newname\"}).", S_CHANGES, t_update_community, true, false, true},
+    {"remove_community", "Delete a v1/v2c community.", S_NAME, t_remove_community, true, false, true},
     {"list_v3_users", "List SNMPv3 USM users (passwords masked).", S_EMPTY, t_list_v3_users, false},
     {"add_v3_user", "Create an SNMPv3 user (takes effect immediately; call save_config to persist). auth md5|sha|none, priv des|aes128|none, passwords >= 8 chars, access ro|rw.",
-     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"auth\":{\"type\":\"string\"},\"auth_pass\":{\"type\":\"string\"},\"priv\":{\"type\":\"string\"},\"priv_pass\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]}},\"required\":[\"name\"]}", t_add_v3_user, true},
-    {"update_v3_user", "Change an SNMPv3 user (merge patch).", S_CHANGES, t_update_v3_user, true},
-    {"remove_v3_user", "Delete an SNMPv3 user.", S_NAME, t_remove_v3_user, true},
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"auth\":{\"type\":\"string\"},\"auth_pass\":{\"type\":\"string\"},\"priv\":{\"type\":\"string\"},\"priv_pass\":{\"type\":\"string\"},\"access\":{\"type\":\"string\",\"enum\":[\"ro\",\"rw\"]}},\"required\":[\"name\"]}", t_add_v3_user, true, false, true},
+    {"update_v3_user", "Change an SNMPv3 user (merge patch).", S_CHANGES, t_update_v3_user, true, false, true},
+    {"remove_v3_user", "Delete an SNMPv3 user.", S_NAME, t_remove_v3_user, true, false, true},
     {"get_v3_engine", "The agent's SNMPv3 engine ID, boots and time.", S_EMPTY, t_get_v3_engine, false},
 
     {"get_wifi", "WiFi state: mode (STA/hotspot), SSID, IP, RSSI, hostname.", S_EMPTY, t_get_wifi, false},
-    {"set_wifi", "Store new WiFi credentials (NVS) and connect. Falls back to the hotspot on failure. wait_s>0 blocks until connected/failed.",
-     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":60}},\"required\":[\"ssid\"]}", t_set_wifi, true},
+    {"set_wifi", "Store new WiFi credentials (NVS) and connect. Falls back to the hotspot on failure. wait_s>0 blocks until connected/failed (at most 15 s; larger values are capped).",
+     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":15}},\"required\":[\"ssid\"]}", t_set_wifi, true, true},
     {"reboot", "Restart the device in 1 s (unsaved RAM config is lost).", S_EMPTY, t_reboot, true},
 };
 #define TOOLS_N (sizeof(s_tools) / sizeof(s_tools[0]))
@@ -1233,6 +1259,11 @@ cJSON *mcp_tools_list(void)
     return arr;
 }
 
+/* Flash-writing tool calls in the current HTTP request (MCP runs on one httpd task). */
+static int s_flash_calls;
+
+void mcp_tools_request_begin(void) { s_flash_calls = 0; }
+
 cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
 {
     static cJSON *empty;
@@ -1246,7 +1277,16 @@ cJSON *mcp_tools_call(const char *name, const cJSON *args, bool *is_error)
     }
     int64_t t0 = esp_timer_get_time();
     if (!t) snprintf(err, sizeof(err), "unknown tool '%s'", name ? name : "");
-    else r = t->fn(args, err, sizeof(err));
+    else if (t->flash && s_flash_calls++ > 0)
+        snprintf(err, sizeof(err), "%s writes flash and another flash-writing tool already ran in this request "
+                 "(save_config, set_wifi, generate_http_tls, finish/remove_http_payload); send it in a separate request", name);
+    else if (t->cfg_tx) {
+        /* Hold the (recursive) config lock from the copy to the commit, so an SNMP SET that
+         * lands in between is not silently reverted by the edited copy (L3). */
+        cfg_lock();
+        r = t->fn(args, err, sizeof(err));
+        cfg_unlock();
+    } else r = t->fn(args, err, sizeof(err));
     int ms = (int)((esp_timer_get_time() - t0) / 1000);
     *is_error = (r == NULL);
     if (!r) {

@@ -18,6 +18,7 @@
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include "mdns.h"
+#include "mbedtls/platform_util.h"
 
 static const char *TAG = "trap";
 
@@ -49,6 +50,10 @@ typedef struct {
     char auth_pass[65], priv_pass[65];
 } v3cred_t;
 
+/* cleanup handlers: wipe passwords and localized keys on every return from send_one() */
+static void wipe_cred(v3cred_t *c) { mbedtls_platform_zeroize(c, sizeof(*c)); }
+static void wipe_key(uint8_t (*k)[20]) { mbedtls_platform_zeroize(*k, sizeof(*k)); }
+
 typedef struct {
     bool used;
     uint32_t ip;
@@ -60,7 +65,7 @@ typedef struct {
 } engine_t;
 
 static engine_t s_engines[ENGINE_CACHE_N];
-static SemaphoreHandle_t s_send_lock;     /* one send_trap call at a time */
+static SemaphoreHandle_t s_send_lock;     /* one send_trap call at a time; created by trap_sender_init() */
 static uint32_t s_sent, s_acked, s_failed, s_paced;
 static int64_t s_bucket_us;               /* token bucket: time at which the bucket is empty */
 
@@ -231,7 +236,10 @@ static size_t build_v3_msg(uint8_t *buf, size_t cap, int32_t msgid, bool reporta
     free(scoped);
     free(enc);
     if (w.overflow || s.overflow) return 0;
-    if (auth) usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos);
+    if (auth && !usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos)) {
+        memset(buf, 0, w.pos);   /* never send a frame without a valid digest */
+        return 0;
+    }
     return w.pos;
 }
 
@@ -532,10 +540,18 @@ static bool parse_trap(const cJSON *args, trap_t *t, char *err, size_t n)
     /* uptime and varbinds are read under the config lock (consistent snapshot) */
     snmp_oid_t up;
     oid_set(&up, SYSUPTIME0, 9);
+    /* sysUpTime.0 can be overridden with any type and up to MIBV_MAX_LEN bytes: read it into a
+     * full-size buffer and use it only when it is a 4-byte TimeTicks (review H4) */
     uint8_t ty;
-    uint8_t ub[8];
+    uint8_t ub[MIBV_MAX_LEN];
     uint16_t ul;
-    t->uptime = mib_read(&up, &ty, ub, &ul) && ul == 4 ? *(uint32_t *)ub : (uint32_t)(esp_timer_get_time() / 10000);
+    uint32_t up32;
+    if (mib_read(&up, &ty, ub, sizeof(ub), &ul) && ty == ASN_TIMETICKS && ul == sizeof(up32)) {
+        memcpy(&up32, ub, sizeof(up32));
+        t->uptime = up32;
+    } else {
+        t->uptime = (uint32_t)(esp_timer_get_time() / 10000);
+    }
 
     const cJSON *vbs = cJSON_GetObjectItemCaseSensitive(args, "varbinds");
     if (vbs && !cJSON_IsArray(vbs)) { snprintf(err, n, "'varbinds' must be an array"); return false; }
@@ -555,7 +571,7 @@ static bool parse_trap(const cJSON *args, trap_t *t, char *err, size_t n)
         if (!mib_resolve_ref(ref, &d->oid, e2, sizeof(e2))) { snprintf(err, n, "varbinds[%d]: %s", i, e2); ok = false; break; }
         const cJSON *val = cJSON_IsObject(v) ? cJSON_GetObjectItemCaseSensitive(v, "value") : NULL;
         const char *tname = cJSON_IsObject(v) ? jstr(v, "type", NULL) : NULL;
-        bool live = mib_read(&d->oid, &d->type, d->buf, &d->len);
+        bool live = mib_read(&d->oid, &d->type, d->buf, sizeof(d->buf), &d->len);
         if (!val) {
             if (!live) { snprintf(err, n, "varbinds[%d]: no such instance '%s' (give type+value for a literal)", i, ref); ok = false; }
             continue;
@@ -638,7 +654,7 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
     }
 
     /* SNMPv3 */
-    v3cred_t c;
+    v3cred_t c __attribute__((cleanup(wipe_cred)));
     if (!get_cred(rcv, &c, res->msg, sizeof(res->msg))) return;
     cJSON_AddStringToObject(jr, "user", c.user);
     cJSON_AddStringToObject(jr, "security_level", level_name(&c));
@@ -680,9 +696,13 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
     for (int i = 0; i < elen; i++) sprintf(hex + 2 * i, "%02x", eid[i]);
     cJSON_AddStringToObject(jr, "engine_id", hex);
 
-    uint8_t akey[20], pkey[20];
-    usm_localize(c.auth, c.auth_pass, eid, elen, akey);
-    if (c.priv) usm_localize(c.auth, c.priv_pass, eid, elen, pkey);
+    uint8_t akey[20] __attribute__((cleanup(wipe_key)));
+    uint8_t pkey[20] __attribute__((cleanup(wipe_key))) = {0};
+    if (!usm_localize(c.auth, c.auth_pass, eid, elen, akey) ||
+        (c.priv && !usm_localize(c.auth, c.priv_pass, eid, elen, pkey))) {
+        snprintf(res->msg, sizeof(res->msg), "key localization failed");
+        return;
+    }
 
     int32_t reqid = rand_id();
     ber_w_t w;
@@ -697,7 +717,7 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
         int32_t msgid = rand_id();
         size_t len = build_v3_msg(buf, MSG_MAX_SIZE, msgid, inform, eid, elen, boots, etime, c.user,
                                   c.auth, c.priv, akey, pkey, pdu, pdu_len);
-        if (!len) { snprintf(res->msg, sizeof(res->msg), "message too large / encryption failed"); return; }
+        if (!len) { snprintf(res->msg, sizeof(res->msg), "message too large, or encryption/authentication failed"); return; }
         rate_pace();
         res->attempts++;
         if (!send_to(sock, ip, port, buf, len)) { snprintf(res->msg, sizeof(res->msg), "sendto failed (errno %d)", errno); return; }
@@ -727,6 +747,13 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
 
 /* ---------- public ---------- */
 
+esp_err_t trap_sender_init(void)
+{
+    if (!usm_init()) return ESP_ERR_NO_MEM;
+    s_send_lock = xSemaphoreCreateMutex();
+    return s_send_lock ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
 cJSON *trap_send(const cJSON *args, char *err, size_t n)
 {
     const cJSON *rcvs = cJSON_GetObjectItemCaseSensitive(args, "receivers");
@@ -754,7 +781,6 @@ cJSON *trap_send(const cJSON *args, char *err, size_t n)
     struct sockaddr_in any = { .sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = htonl(INADDR_ANY) };
     bind(sock, (struct sockaddr *)&any, sizeof(any));
 
-    if (!s_send_lock) s_send_lock = xSemaphoreCreateMutex();
     xSemaphoreTake(s_send_lock, portMAX_DELAY);
 
     char oidstr[160];

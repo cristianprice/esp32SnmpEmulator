@@ -6,6 +6,7 @@
 #include "config_store.h"
 #include "events.h"
 #include "snmp_agent.h"
+#include "trap_sender.h"
 #include "net.h"
 #include "mcp_server.h"
 #include "http_sim.h"
@@ -25,6 +26,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     cfg_init();
+    ESP_ERROR_CHECK(trap_sender_init());   /* locks exist before any task can send a trap */
     ui_start();
     net_start();
     snmp_agent_netif_init();
