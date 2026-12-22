@@ -1,4 +1,5 @@
 /* Glue between lwIP's SNMP agent (compiled from the IDF lwIP tree) and our config. */
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -18,6 +19,7 @@
 #include "lwip/apps/snmp_threadsync.h"
 #include "lwip/apps/snmp_snmpv2_framework.h"
 #include "lwip/apps/snmp_snmpv2_usm.h"
+#include "mbedtls/md.h"
 #include "snmp_msg.h"
 #include "snmp_agent.h"
 #include "config_store.h"
@@ -36,11 +38,19 @@ typedef struct {
     snmpv3_priv_algo_t priv;
     uint8_t auth_key[20];
     uint8_t priv_key[20];
+    uint8_t fp[8];                /* SHA-1 prefix of (algorithms, passwords, engine ID) of the keys */
     bool rw;
+    bool ready;                   /* keys localized; only ready users are visible to lwIP (review M2) */
 } v3_user_t;
 
+/* Users from the config (cfg lock). Localizing a key costs ~0.5 s on the C3 (1 MB of hashing),
+ * so apply_users() (config listener, lock held) only keeps the keys whose fingerprint is
+ * unchanged; the others are computed by the snmp task outside the lock (rekey_pending) and
+ * swapped in. A user is invisible to lwIP until its keys are ready. */
 static v3_user_t s_users[MAX_USERS];
 static int s_nusers;
+static uint32_t s_users_gen;      /* bumped by apply_users(): keys computed for an older table are dropped */
+static volatile bool s_rekey;
 static char s_engine_id[32];
 static uint8_t s_engine_len;
 
@@ -87,7 +97,16 @@ void snmpv3_reset_engine_time(void) { }
 static v3_user_t *find_user(const char *name)
 {
     for (int i = 0; i < s_nusers; i++) {
-        if (!strcmp(s_users[i].name, name)) return &s_users[i];
+        if (s_users[i].ready && !strcmp(s_users[i].name, name)) return &s_users[i];
+    }
+    return NULL;
+}
+
+/* index-th ready user (lwIP enumerates users for usmUserTable) */
+static const v3_user_t *ready_user(int index)
+{
+    for (int i = 0; i < s_nusers; i++) {
+        if (s_users[i].ready && index-- == 0) return &s_users[i];
     }
     return NULL;
 }
@@ -104,7 +123,12 @@ err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t 
     return ERR_OK;
 }
 
-u8_t snmpv3_get_amount_of_users(void) { return (u8_t)s_nusers; }
+u8_t snmpv3_get_amount_of_users(void)
+{
+    u8_t n = 0;
+    for (int i = 0; i < s_nusers; i++) n += s_users[i].ready;
+    return n;
+}
 
 err_t snmpv3_get_user_storagetype(const char *username, snmpv3_user_storagetype_t *st)
 {
@@ -115,9 +139,10 @@ err_t snmpv3_get_user_storagetype(const char *username, snmpv3_user_storagetype_
 
 err_t snmpv3_get_username(char *username, u8_t index)
 {
-    if (index >= s_nusers) return ERR_VAL;
+    const v3_user_t *u = ready_user(index);
+    if (!u) return ERR_VAL;
     /* lwIP's buffer is char username[32] (snmp_snmpv2_usm.c); names are <= 31 (review H6) */
-    strlcpy(username, s_users[index].name, 32);
+    strlcpy(username, u->name, 32);
     return ERR_OK;
 }
 
@@ -183,23 +208,68 @@ static void build_engine_id(void)
     s_engine_len = 11;
 }
 
-static void localize(snmpv3_auth_algo_t algo, const char *pass, uint8_t *key)
+static void localize(snmpv3_auth_algo_t algo, const char *pass, const uint8_t *eid, uint8_t elen, uint8_t *key)
 {
     memset(key, 0, 20);
     if (algo == SNMP_V3_AUTH_ALGO_MD5) {
-        snmpv3_password_to_key_md5((const u8_t *)pass, strlen(pass), (const u8_t *)s_engine_id, s_engine_len, key);
+        snmpv3_password_to_key_md5((const u8_t *)pass, strlen(pass), eid, elen, key);
     } else if (algo == SNMP_V3_AUTH_ALGO_SHA) {
-        snmpv3_password_to_key_sha((const u8_t *)pass, strlen(pass), (const u8_t *)s_engine_id, s_engine_len, key);
+        snmpv3_password_to_key_sha((const u8_t *)pass, strlen(pass), eid, elen, key);
     }
 }
 
+static snmpv3_auth_algo_t auth_of(const cJSON *u)
+{
+    const char *a = cfg_str_of(u, "auth", "none");
+    return !strcmp(a, "md5") ? SNMP_V3_AUTH_ALGO_MD5 : !strcmp(a, "sha") ? SNMP_V3_AUTH_ALGO_SHA : SNMP_V3_AUTH_ALGO_INVAL;
+}
+
+static snmpv3_priv_algo_t priv_of(const cJSON *u)
+{
+    const char *p = cfg_str_of(u, "priv", "none");
+    return !strcmp(p, "des") ? SNMP_V3_PRIV_ALGO_DES : !strcmp(p, "aes128") ? SNMP_V3_PRIV_ALGO_AES : SNMP_V3_PRIV_ALGO_INVAL;
+}
+
+/* fingerprint of everything the localized keys depend on (SHA-1 through mbedtls_md, which
+ * lwIP's USM already links, so no new code lands in IRAM) */
+static void key_fp(snmpv3_auth_algo_t auth, const char *ap, snmpv3_priv_algo_t priv, const char *pp, const uint8_t *eid,
+                   uint8_t elen, uint8_t fp[8])
+{
+    uint8_t h[20] = {0}, a = (uint8_t)auth, b = (uint8_t)priv;
+    mbedtls_md_context_t c;
+    mbedtls_md_init(&c);
+    if (mbedtls_md_setup(&c, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 0) != 0 || mbedtls_md_starts(&c) != 0 ||
+        mbedtls_md_update(&c, &a, 1) != 0 || mbedtls_md_update(&c, (const uint8_t *)ap, strlen(ap) + 1) != 0 ||
+        mbedtls_md_update(&c, &b, 1) != 0 || mbedtls_md_update(&c, (const uint8_t *)pp, strlen(pp) + 1) != 0 ||
+        mbedtls_md_update(&c, &elen, 1) != 0 || mbedtls_md_update(&c, eid, elen) != 0 || mbedtls_md_finish(&c, h) != 0) {
+        memset(h, 0xff, sizeof(h));   /* matches no stored fingerprint of real keys: keys are recomputed */
+        h[0] = (uint8_t)esp_timer_get_time();
+    }
+    mbedtls_md_free(&c);
+    memcpy(fp, h, 8);
+}
+
+static const cJSON *cfg_user(const char *name)
+{
+    const cJSON *u;
+    cJSON_ArrayForEach(u, cfg_get("agent.v3.users")) {
+        if (!strcmp(cfg_str_of(u, "name", ""), name)) return u;
+    }
+    return NULL;
+}
+
+/* Config listener (lock held): rebuilds the user table. Keys are reused when algorithms,
+ * passwords and engine ID are unchanged (review M2); everything else is left to the snmp task. */
 static void apply_users(void)
 {
-    const cJSON *users = cfg_get("agent.v3.users");
+    v3_user_t *old = malloc(sizeof(s_users));   /* previous table, to reuse its keys */
+    int nold = old ? s_nusers : 0;
+    if (old) memcpy(old, s_users, sizeof(s_users));
     const cJSON *u;
+    int pending = 0;
     s_nusers = 0;
-    int64_t t0 = esp_timer_get_time();
-    cJSON_ArrayForEach(u, users) {
+    s_users_gen++;
+    cJSON_ArrayForEach(u, cfg_get("agent.v3.users")) {
         if (s_nusers >= MAX_USERS) break;
         const char *name = cfg_str_of(u, "name", "");
         if (!v3_user_fits(s_engine_len, name)) {
@@ -211,15 +281,88 @@ static void apply_users(void)
         v3_user_t *d = &s_users[s_nusers++];
         memset(d, 0, sizeof(*d));
         strlcpy(d->name, name, sizeof(d->name));
-        const char *auth = cfg_str_of(u, "auth", "none");
-        const char *priv = cfg_str_of(u, "priv", "none");
-        d->auth = !strcmp(auth, "md5") ? SNMP_V3_AUTH_ALGO_MD5 : !strcmp(auth, "sha") ? SNMP_V3_AUTH_ALGO_SHA : SNMP_V3_AUTH_ALGO_INVAL;
-        d->priv = !strcmp(priv, "des") ? SNMP_V3_PRIV_ALGO_DES : !strcmp(priv, "aes128") ? SNMP_V3_PRIV_ALGO_AES : SNMP_V3_PRIV_ALGO_INVAL;
+        d->auth = auth_of(u);
+        d->priv = priv_of(u);
         d->rw = !strcmp(cfg_str_of(u, "access", "ro"), "rw");
-        localize(d->auth, cfg_str_of(u, "auth_pass", ""), d->auth_key);
-        if (d->priv != SNMP_V3_PRIV_ALGO_INVAL) localize(d->auth, cfg_str_of(u, "priv_pass", ""), d->priv_key);
+        key_fp(d->auth, cfg_str_of(u, "auth_pass", ""), d->priv, cfg_str_of(u, "priv_pass", ""),
+               (const uint8_t *)s_engine_id, s_engine_len, d->fp);
+        d->ready = d->auth == SNMP_V3_AUTH_ALGO_INVAL;   /* noAuthNoPriv: no keys */
+        for (int k = 0; k < nold && !d->ready; k++) {
+            if (old[k].ready && !memcmp(old[k].fp, d->fp, sizeof(d->fp))) {
+                memcpy(d->auth_key, old[k].auth_key, sizeof(d->auth_key));
+                memcpy(d->priv_key, old[k].priv_key, sizeof(d->priv_key));
+                d->ready = true;
+            }
+        }
+        pending += !d->ready;
     }
-    ESP_LOGI(TAG, "%d v3 user(s), keys localized in %d ms", s_nusers, (int)((esp_timer_get_time() - t0) / 1000));
+    if (old) {
+        memset(old, 0, sizeof(s_users));
+        free(old);
+    }
+    memset(&s_users[s_nusers], 0, sizeof(s_users) - (size_t)s_nusers * sizeof(s_users[0]));
+    if (pending) s_rekey = true;
+    ESP_LOGI(TAG, "%d v3 user(s), %d to (re)localize", s_nusers, pending);
+}
+
+/* snmp task, outside the config lock (review M2): localizes the keys of users that are not
+ * ready, one user at a time, and swaps them in if the user table has not been rebuilt
+ * meanwhile. SNMP requests wait meanwhile; MCP, HTTP and the UI do not (no lock held). */
+static void rekey_pending(void)
+{
+    s_rekey = false;
+    int64_t t0 = esp_timer_get_time();
+    int done = 0;
+    for (;;) {
+        cfg_lock();
+        int i = 0;
+        while (i < s_nusers && s_users[i].ready) i++;
+        if (i == s_nusers) {
+            cfg_unlock();
+            break;
+        }
+        uint32_t gen = s_users_gen;
+        char name[V3_NAME_MAX + 1];
+        uint8_t eid[sizeof(s_engine_id)], elen = s_engine_len;
+        snmpv3_auth_algo_t auth = s_users[i].auth;
+        snmpv3_priv_algo_t priv = s_users[i].priv;
+        strlcpy(name, s_users[i].name, sizeof(name));
+        memcpy(eid, s_engine_id, elen);
+        const cJSON *cu = cfg_user(name);
+        char *ap = strdup(cu ? cfg_str_of(cu, "auth_pass", "") : "");
+        char *pp = strdup(cu ? cfg_str_of(cu, "priv_pass", "") : "");
+        cfg_unlock();
+        if (!ap || !pp) {
+            free(ap);
+            free(pp);
+            s_rekey = true;   /* out of memory: retry on the next loop */
+            return;
+        }
+        uint8_t ak[20], pk[20] = {0}, fp[8];
+        key_fp(auth, ap, priv, pp, eid, elen, fp);
+        /* same priority as httpd: FreeRTOS time slicing keeps MCP and HTTP running meanwhile
+         * (vTaskPrioritySet() would add ~0.5 KB of IRAM code on the C3) */
+        localize(auth, ap, eid, elen, ak);
+        if (priv != SNMP_V3_PRIV_ALGO_INVAL) localize(auth, pp, eid, elen, pk);
+        memset(ap, 0, strlen(ap));
+        memset(pp, 0, strlen(pp));
+        free(ap);
+        free(pp);
+        cfg_lock();
+        if (gen == s_users_gen && !s_users[i].ready && !strcmp(s_users[i].name, name)) {
+            memcpy(s_users[i].auth_key, ak, sizeof(ak));
+            memcpy(s_users[i].priv_key, pk, sizeof(pk));
+            memcpy(s_users[i].fp, fp, sizeof(fp));
+            s_users[i].ready = true;
+            done++;
+        }
+        cfg_unlock();
+        memset(ak, 0, sizeof(ak));
+        memset(pk, 0, sizeof(pk));
+        vTaskDelay(1);   /* let IDLE run between keys (task watchdog on the single-core C3) */
+    }
+    if (done) ESP_LOGI(TAG, "%d v3 user(s) keyed in %d ms (outside the config lock)", done,
+                       (int)((esp_timer_get_time() - t0) / 1000));
 }
 
 static bool version_allowed(const char *v)
@@ -393,6 +536,7 @@ static void snmp_task(void *arg)
             snmp_traps_handle = conn;
             ESP_LOGI(TAG, "agent listening on UDP %d", s_port);
         }
+        if (s_rekey) rekey_pending();
         struct netbuf *buf = NULL;
         if (netconn_recv(conn, &buf) == ERR_OK) {
             cfg_lock();
