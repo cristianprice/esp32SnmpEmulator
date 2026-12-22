@@ -35,7 +35,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this
 | L7 | No overall send deadline for MCP replies | fixed | rob: e114507 |
 | L8 | `set_wifi` hostname not validated | fixed | rob: 6735a4e |
 | L9 | OID parsing edge cases | fixed: arcs > 2^32 − 1 and bad first arcs refused, `ber_put_oid` refuses overflow | sec: 308206b |
-| L10 | Lazy mutex creation (`usm.c`, `trap_sender.c`) | fixed: both mutexes created in `trap_sender_init()` from `app_main` before any task starts; lazy creation removed | all: `L10:` commit |
+| L10 | Lazy mutex creation (`usm.c`, `trap_sender.c`) | fixed: both mutexes created in `trap_sender_init()` from `app_main` before any task starts; lazy creation removed | all: a8d96a0 |
 | L11 | Hard-coded firmware version | fixed: `tools/fw_version.py` (`git describe`, `dependencies.lock` ignored for `-dirty`) | rob: 515ebe4, ad8392d |
 | L12 | Embedded default config may go stale | checked: does not apply (incremental build regenerates it) | rob: — (doc) |
 | L13 | Retained `sdkconfig.<env>` | README: delete `sdkconfig.<env>` after changing defaults | rob: e851fba |
@@ -58,14 +58,14 @@ Static RAM is unchanged by both (DRAM/DIRAM equal to the fix/all row in the tabl
   - `mbedtls_md_info_from_type()` NULL is checked (localization and HMAC).
   - Temporary key material is wiped with `mbedtls_platform_zeroize` on every exit: the cache-index hash, the 64-byte password block, the intermediate `Ku`, the full HMAC digest and the DES pre-IV/IV.
   - There is no decrypt path in `usm.c` (outbound only; incoming v3 is lwIP's own USM, and inform acks are not decrypted, see L1).
-- **Callers (`src/trap_sender.c`):** `send_one()` fails the receiver with "key localization failed" before anything is built or sent; `build_v3_msg()` returns 0 (and clears the frame) when the HMAC fails, so no frame goes out with a bad digest. The v3 credentials (passwords) and both localized keys in `send_one()` are wiped on every return (GCC `cleanup` attribute).
+- **Callers (`src/trap_sender.c`, checked by build and inspection, not host-tested):** `send_one()` fails the receiver with "key localization failed" before anything is built or sent; `build_v3_msg()` returns 0 (and clears the frame) when the HMAC fails, so no frame goes out with a bad digest. The v3 credentials (passwords) and both localized keys in `send_one()` are wiped on every return (GCC `cleanup` attribute).
 - **Not changed:** `snmp_agent.c:localize()` (agent-side keys for lwIP, review M2) still calls lwIP's `snmpv3_password_to_key_*()`, outside this finding's scope; it could use the same checked derivation.
 - **Host test:** `make -C test/host/snmp usm` (in `all-tests`). `usm.c` is built with ASan/UBSan against IDF's own mbedTLS sources (minimal config) and every mbedTLS function it calls is wrapped (`-Wl,--wrap`) with a fail-the-Nth-call counter. Checks:
   - RFC 3414 A.3.1/A.3.2 key vectors ("maplesyrup") and an independent one-shot reference;
-  - a cold localization is 16,400 mbedTLS calls: calls 1–16, every 509th and the last 16 are failed once each (65 points per algorithm, MD5 and SHA). Each must return false with a zero key, and the clean retry must do a full derivation (nothing was cached) and match the reference;
+  - a cold localization is 16,400 mbedTLS calls: calls 1–16, every 509th and the last 16 are failed once each (65 sampled points per algorithm, MD5 and SHA, covering every call site). Each must return false with a zero key, and the clean retry must do a full derivation (nothing was cached) and match the reference;
   - a cached key is not served when the cache-index hash fails;
   - HMAC (both calls) and DES/AES (setkey, crypt) failures: false, zeroed output, `*out_len == 0`; the successful ciphertext decrypts to the input.
-  - Result: 868 checks, 0 failed.
+  - Result: 868 checks at the L2 commit (871 with L10's init checks), 0 failed.
 - **RAM:** static DRAM/DIRAM +0 B on all three envs; image +820 B (C3), +752 B (GEEK), +748 B (Pocket). Stack in `send_one()`/`usm_localize()` about the same (the 64-byte block and `Ku` replace lwIP's 64/72-byte buffer).
 - **Device check (later):** `send_trap` to a v3 authPriv receiver (MD5+DES and SHA+AES) still works (`snmptrapd` with the same user), and an inform to `snmptrapd` is acked.
 
@@ -77,7 +77,7 @@ Static RAM is unchanged by both (DRAM/DIRAM equal to the fix/all row in the tabl
   - `trap_sender.c` `s_send_lock` (one `send_trap` at a time): created by the new `trap_sender_init()`, which calls `usm_init()` first.
 - **Fix:** `app_main` calls `ESP_ERROR_CHECK(trap_sender_init())` right after `cfg_init()`, before `ui_start()`, `net_start()`, the SNMP agent and the MCP server (the only caller of `trap_send`, via `mcp_tools.c`). A failed creation stops the boot instead of leaving a NULL lock. Both lazy lines are gone; `grep -n 'if (!s_.*lock)' src/` finds nothing.
 - **Salt:** the `s_salt` counter is now seeded and incremented under `s_lock`. It is still seeded at first use, so `esp_random()` normally runs with Wi-Fi up (true RNG); seeding at boot would draw it before the RF is on.
-- **Other mutexes checked (no change):** `config_store.c` `s_mutex` (`cfg_init`), `http_payload.c` `s_lock` and `http_sim.c` `s_routes_lock` (`http_sim_start`) and `spi_lcd.c` `s_done` (binary semaphore, display init) are all created once in an init function. Note: `http_sim_start()` runs after `mcp_server_start()`, so in principle an MCP config commit that reaches `http_sim_apply()` before it would take a NULL `s_routes_lock`; Wi-Fi association takes seconds, so this is not reachable in practice, and it is not a lazy creation.
+- **Other mutexes checked (no change):** `config_store.c` `s_mutex` (`cfg_init`), `http_payload.c` `s_lock` and `http_sim.c` `s_routes_lock` (`http_sim_start`) and `spi_lcd.c` `s_done` (binary semaphore, display init) are all created once in an init function (`http_sim_apply()` returns before taking `s_routes_lock` while `s_retire`, created after it, is NULL).
 - **Host test:** `test_usm` calls `usm_init()` first; its stub mutex aborts on a NULL handle and counts creations (exactly 1 after init and after all tests). 871 checks, 0 failed.
 - **RAM:** static +0 B on all envs. Heap: the two mutexes (about 90 B each with heap overhead) are allocated at boot instead of at the first `send_trap`; they were never freed before either. Image +136 B (C3), +96 B (GEEK), +100 B (Pocket); L2 + L10 together +956 / +848 / +848 B.
 - **Device check (later):** boot log has no `trap_sender_init` error; two MCP clients calling `send_trap` at the same time both succeed.
