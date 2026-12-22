@@ -15,6 +15,10 @@
 
 static const char *TAG = "mib";
 
+/* every value buffer handed to lwIP's get_value (ent_get_value, mib_read) must hold its largest
+ * value (review H4); raise MIBV_MAX_LEN together with SNMP_MAX_OCTET_STRING_LEN/OBJ_ID_LEN */
+_Static_assert(MIBV_MAX_LEN >= SNMP_MAX_VALUE_SIZE, "MIBV_MAX_LEN must be >= lwIP SNMP_MAX_VALUE_SIZE");
+
 #define MAX_SCALARS   128
 #define MAX_TABLES    16
 #define MAX_COLUMNS   24
@@ -753,12 +757,13 @@ bool mib_resolve_ref(const char *ref, snmp_oid_t *oid, char *err, size_t n)
     return true;
 }
 
-static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t *buf, uint16_t *len)
+static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     bool ok = false;
-    if ((ni->access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni->get_value) {
+    /* get_value has no size argument and may write SNMP_MAX_VALUE_SIZE bytes (review H4) */
+    if ((ni->access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni->get_value && cap >= SNMP_MAX_VALUE_SIZE) {
         s16_t l = ni->get_value(ni, buf);
-        if (l >= 0) {
+        if (l >= 0 && (size_t)(l & ~SNMP_GET_VALUE_RAW_DATA) <= cap) {
             *len = (uint16_t)(l & ~SNMP_GET_VALUE_RAW_DATA);
             *type = ni->asn1_type;
             ok = true;
@@ -768,18 +773,18 @@ static bool read_instance(struct snmp_node_instance *ni, uint8_t *type, uint8_t 
     return ok;
 }
 
-bool mib_read(const snmp_oid_t *oid, uint8_t *type, uint8_t *buf, uint16_t *len)
+bool mib_read(const snmp_oid_t *oid, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     struct snmp_node_instance ni;
     memset(&ni, 0, sizeof(ni));
     cfg_lock();
     bool ok = snmp_get_node_instance_from_oid(oid->v, oid->len, &ni) == SNMP_ERR_NOERROR &&
-              read_instance(&ni, type, buf, len);
+              read_instance(&ni, type, buf, cap, len);
     cfg_unlock();
     return ok;
 }
 
-bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8_t *buf, uint16_t *len)
+bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8_t *buf, size_t cap, uint16_t *len)
 {
     struct snmp_obj_id cur;
     snmp_oid_assign(&cur, oid->v, oid->len);
@@ -790,7 +795,7 @@ bool mib_read_next(const snmp_oid_t *oid, snmp_oid_t *next, uint8_t *type, uint8
         struct snmp_obj_id found;
         memset(&ni, 0, sizeof(ni));
         if (snmp_get_next_node_instance_from_oid(cur.id, cur.len, NULL, NULL, &found, &ni) != SNMP_ERR_NOERROR) break;
-        ok = read_instance(&ni, type, buf, len);
+        ok = read_instance(&ni, type, buf, cap, len);
         next->len = found.len > SNMP_MAX_OID_LEN ? SNMP_MAX_OID_LEN : found.len;
         memcpy(next->v, found.id, next->len * 4u);
         cur = found;

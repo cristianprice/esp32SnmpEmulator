@@ -320,7 +320,7 @@ static cJSON *snapshot(const snmp_oid_t *obj, char *err, size_t n)
     snmp_oid_t cur = *obj, next;
     uint8_t type;
     uint16_t len;
-    while (buf && count < SNAP_MAX && mib_read_next(&cur, &next, &type, buf, &len)) {
+    while (buf && count < SNAP_MAX && mib_read_next(&cur, &next, &type, buf, MIBV_MAX_LEN, &len)) {
         if (!oid_is_prefix(obj, &next)) break;
         cur = next;
         count++;
@@ -784,7 +784,7 @@ static cJSON *t_get_value(const cJSON *a, char *err, size_t n)
     uint8_t *buf = malloc(MIBV_MAX_LEN), type;
     uint16_t len;
     cJSON *r = NULL;
-    if (buf && mib_read(&oid, &type, buf, &len)) r = value_json(&oid, type, buf, len);
+    if (buf && mib_read(&oid, &type, buf, MIBV_MAX_LEN, &len)) r = value_json(&oid, type, buf, len);
     else snprintf(err, n, "no such instance");
     free(buf);
     return r;
@@ -818,7 +818,7 @@ static cJSON *t_set_value(const cJSON *a, char *err, size_t n)
     }
     uint8_t *buf = malloc(MIBV_MAX_LEN), type;
     uint16_t len;
-    cJSON *r = (buf && mib_read(&oid, &type, buf, &len)) ? value_json(&oid, type, buf, len) : cJSON_CreateObject();
+    cJSON *r = (buf && mib_read(&oid, &type, buf, MIBV_MAX_LEN, &len)) ? value_json(&oid, type, buf, len) : cJSON_CreateObject();
     free(buf);
     if (snap) cJSON_AddItemToObject(r, "auto_override", snap);
     cJSON_AddStringToObject(r, "note", "RAM only; call save_config to persist");
@@ -846,7 +846,7 @@ static cJSON *t_walk(const cJSON *a, char *err, size_t n)
     snmp_oid_t cur = root, next;
     int cnt = 0;
     bool more = false;
-    while (buf && mib_read_next(&cur, &next, &type, buf, &len) && oid_is_prefix(&root, &next)) {
+    while (buf && mib_read_next(&cur, &next, &type, buf, MIBV_MAX_LEN, &len) && oid_is_prefix(&root, &next)) {
         if (cnt == max) { more = true; break; }
         cJSON_AddItemToArray(items, value_json(&next, type, buf, len));
         cur = next;

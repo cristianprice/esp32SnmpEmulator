@@ -532,10 +532,18 @@ static bool parse_trap(const cJSON *args, trap_t *t, char *err, size_t n)
     /* uptime and varbinds are read under the config lock (consistent snapshot) */
     snmp_oid_t up;
     oid_set(&up, SYSUPTIME0, 9);
+    /* sysUpTime.0 can be overridden with any type and up to MIBV_MAX_LEN bytes: read it into a
+     * full-size buffer and use it only when it is a 4-byte TimeTicks (review H4) */
     uint8_t ty;
-    uint8_t ub[8];
+    uint8_t ub[MIBV_MAX_LEN];
     uint16_t ul;
-    t->uptime = mib_read(&up, &ty, ub, &ul) && ul == 4 ? *(uint32_t *)ub : (uint32_t)(esp_timer_get_time() / 10000);
+    uint32_t up32;
+    if (mib_read(&up, &ty, ub, sizeof(ub), &ul) && ty == ASN_TIMETICKS && ul == sizeof(up32)) {
+        memcpy(&up32, ub, sizeof(up32));
+        t->uptime = up32;
+    } else {
+        t->uptime = (uint32_t)(esp_timer_get_time() / 10000);
+    }
 
     const cJSON *vbs = cJSON_GetObjectItemCaseSensitive(args, "varbinds");
     if (vbs && !cJSON_IsArray(vbs)) { snprintf(err, n, "'varbinds' must be an array"); return false; }
@@ -555,7 +563,7 @@ static bool parse_trap(const cJSON *args, trap_t *t, char *err, size_t n)
         if (!mib_resolve_ref(ref, &d->oid, e2, sizeof(e2))) { snprintf(err, n, "varbinds[%d]: %s", i, e2); ok = false; break; }
         const cJSON *val = cJSON_IsObject(v) ? cJSON_GetObjectItemCaseSensitive(v, "value") : NULL;
         const char *tname = cJSON_IsObject(v) ? jstr(v, "type", NULL) : NULL;
-        bool live = mib_read(&d->oid, &d->type, d->buf, &d->len);
+        bool live = mib_read(&d->oid, &d->type, d->buf, sizeof(d->buf), &d->len);
         if (!val) {
             if (!live) { snprintf(err, n, "varbinds[%d]: no such instance '%s' (give type+value for a literal)", i, ref); ok = false; }
             continue;
