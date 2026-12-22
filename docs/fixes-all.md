@@ -6,7 +6,7 @@
 
 ## Findings of emu-review.md
 
-Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in this branch's history.
+Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob), both in this branch's history, or on this branch itself (all; see [Fixes made on this branch](#fixes-made-on-this-branch-l2-l10)).
 
 | id | finding | status | branch: commit |
 |---|---|---|---|
@@ -27,7 +27,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in 
 | M8 | ifIndex / ifType change across Wi-Fi mode switches | skipped: **needs device** confirmation first; fix suggestions in `fixes-fix-robustness.md` | — |
 | M9 | `cfg_lock` held over flash writes and listener restarts | skipped: locking redesign of `config_store.c` / `http_tls.c`, too invasive next to H5 | — |
 | L1 | v3 inform acks not authenticated | skipped: deferred (needs HMAC check + decrypt of the ack) | — |
-| L2 | Unchecked mbedTLS returns in outbound USM (`usm.c`) | **not done on either branch** | — |
+| L2 | Unchecked mbedTLS returns in outbound USM (`usm.c`) | fixed: every return checked, key derivation done in `usm.c` with checked calls, nothing cached on failure, key material wiped | all: `L2:` commit |
 | L3 | Lost updates between MCP edits and SNMP SET | fixed: `cfg_lock` held from copy to commit | rob: d280cea |
 | L4 | lwIP refuses authNoPriv for privacy users | skipped: interop, deferred | — |
 | L5 | lwIP SNMP size limits | skipped: raise only after the M4 RAM measurement (**needs device**) | — |
@@ -43,6 +43,29 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in 
 | L16 (lesson) | = M7 boots | see M7 | sec: c8f68ec |
 | L17 (lesson) | Socket budget | table + `_Static_assert`; `LWIP_MAX_SOCKETS` 26 (C3) / 28 (S3) | rob: 6f30516 |
 | L31 (lesson) | No answer to a SET on a read-only agent | patched defensively in `lwip_patched/snmp_msg.c` (not reachable here) | sec: 9951703 |
+
+## Fixes made on this branch (L2, L10)
+
+### L2: unchecked mbedTLS returns in `usm.c` (outbound v3 traps and informs)
+
+- **Where (before):** `usm.c:50-56` (cache-index SHA-1: `md_setup/starts/update/finish` unchecked, so an OOM left `h` as uninitialized stack that could hit or fill the key cache), `usm.c:71-73` (lwIP's `snmpv3_password_to_key_md5/sha()` are `void` and ignore every mbedTLS return), `usm.c:92` (`mbedtls_md_hmac` unchecked: 12 bytes of uninitialized stack sent as msgAuthenticationParameters), `usm.c:118` and `:134` (`des_setkey_enc` / `aes_setkey_enc` unchecked).
+- **Fix (`src/usm.c`, `src/usm.h`):**
+  - `usm_localize()` and `usm_hmac96()` now return `bool`; `usm_encrypt()` already did. On false the output is zeroed (`key`, `out`; `usm_encrypt` wipes `out` so no plaintext or partial ciphertext stays, and sets `*out_len = 0`).
+  - Key localization (RFC 3414 A.2) is done in `usm.c` with checked `mbedtls_md_*` calls instead of lwIP's unchecked helpers. Empty passwords (lwIP would divide by zero) and engine IDs over 32 octets are refused.
+  - Cache: if the cache-index hash fails, no lookup and no insert. A key is inserted only after the hash and the derivation both succeeded.
+  - `mbedtls_md_info_from_type()` NULL is checked (localization and HMAC).
+  - Temporary key material is wiped with `mbedtls_platform_zeroize` on every exit: the cache-index hash, the 64-byte password block, the intermediate `Ku`, the full HMAC digest and the DES pre-IV/IV.
+  - There is no decrypt path in `usm.c` (outbound only; incoming v3 is lwIP's own USM, and inform acks are not decrypted, see L1).
+- **Callers (`src/trap_sender.c`):** `send_one()` fails the receiver with "key localization failed" before anything is built or sent; `build_v3_msg()` returns 0 (and clears the frame) when the HMAC fails, so no frame goes out with a bad digest. The v3 credentials (passwords) and both localized keys in `send_one()` are wiped on every return (GCC `cleanup` attribute).
+- **Not changed:** `snmp_agent.c:localize()` (agent-side keys for lwIP, review M2) still calls lwIP's `snmpv3_password_to_key_*()`, outside this finding's scope; it could use the same checked derivation.
+- **Host test:** `make -C test/host/snmp usm` (in `all-tests`). `usm.c` is built with ASan/UBSan against IDF's own mbedTLS sources (minimal config) and every mbedTLS function it calls is wrapped (`-Wl,--wrap`) with a fail-the-Nth-call counter. Checks:
+  - RFC 3414 A.3.1/A.3.2 key vectors ("maplesyrup") and an independent one-shot reference;
+  - a cold localization is 16,400 mbedTLS calls: calls 1–16, every 509th and the last 16 are failed once each (65 points per algorithm, MD5 and SHA). Each must return false with a zero key, and the clean retry must do a full derivation (nothing was cached) and match the reference;
+  - a cached key is not served when the cache-index hash fails;
+  - HMAC (both calls) and DES/AES (setkey, crypt) failures: false, zeroed output, `*out_len == 0`; the successful ciphertext decrypts to the input.
+  - Result: 868 checks, 0 failed.
+- **RAM:** static DRAM/DIRAM +0 B on all three envs; image +820 B (C3), +752 B (GEEK), +748 B (Pocket). Stack in `send_one()`/`usm_localize()` about the same (the 64-byte block and `Ku` replace lwIP's 64/72-byte buffer).
+- **Device check (later):** `send_trap` to a v3 authPriv receiver (MD5+DES and SHA+AES) still works (`snmptrapd` with the same user), and an inform to `snmptrapd` is acked.
 
 ## Merge resolutions
 
@@ -83,7 +106,7 @@ Commits are on `fix/snmp-security` (sec) or `fix/robustness` (rob); both are in 
 
 | suite | command | result |
 |---|---|---|
-| security | `make -C test/host/snmp all-tests` | pass: test_peek 35,575 / test_v3_limits 18 / test_oid 19 checks, lwip 34 checks, lwip-unpatched: ASan stack-buffer-overflow (required), cfg 27 checks (23 + 4 merge checks), cfg-unfixed: ASan heap-use-after-free (required); 0 failed |
+| security | `make -C test/host/snmp all-tests` | pass: test_peek 35,575 / test_v3_limits 18 / test_oid 19 checks, lwip 34 checks, lwip-unpatched: ASan stack-buffer-overflow (required), cfg 27 checks (23 + 4 merge checks), cfg-unfixed: ASan heap-use-after-free (required), usm 868 checks (L2); 0 failed |
 | robustness | `make -C test/host` | pass: json_depth 19, mcp_limits 54 checks, http_sim_path; 0 failed |
 
 `test/host/snmp` writes to `OUT ?= /tmp/emu_snmp_host`, which other worktrees share. Pass `OUT=` to keep it separate.
@@ -108,6 +131,6 @@ Flash one env at a time with this branch (`pio run -e <env> -t upload`; `platfor
 
 ## Before merging to main
 
-- Not done on either branch: L2 (unchecked mbedTLS returns in `usm.c`) and L10 (lazy mutexes). L1, L4, L5, M8, M9 and the M7 password storage are deferred, with reasons above.
+- L2 is fixed on this branch; L10 (lazy mutexes) is not done yet. L1, L4, L5, M8, M9 and the M7 password storage are deferred, with reasons above.
 - M5 (PSRAM-first) and the `sys_evt` stack change are configuration changes that only a soak on hardware can confirm.
 - Every build rewrites the tracked `dependencies.lock` for its target. It is not committed here; ignoring it or keeping one per target is still open.

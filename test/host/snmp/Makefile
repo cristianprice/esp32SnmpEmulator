@@ -12,7 +12,9 @@
 #                        check hook binds lwIP to the pre-parse (H1, incl. a differential fuzz)
 #   make lwip-unpatched  the same frames against the unpatched IDF snmp_msg.c: ASan must report
 #                        the stack overflow (proves that `make lwip` detects C1)
-#   make all-tests       everything above
+#   make usm             src/usm.c (outbound v3 keys, HMAC, privacy) with each mbedTLS call
+#                        failed once via -Wl,--wrap (review L2); RFC 3414 A.3 key vectors
+#   make all-tests      everything above
 ROOT    := ../../..
 SRC     := $(ROOT)/src
 IDF     ?= $(HOME)/.platformio/packages/framework-espidf
@@ -99,9 +101,31 @@ cfg-unfixed: $(OUT)/test_cfg_unfixed
 	grep -m1 -E "heap-use-after-free" $(OUT)/cfg_unfixed.log && \
 	    echo "OK: ASan reports the use-after-free in the unfixed config swap ($(BASE))"
 
-all-tests: test lwip lwip-unpatched cfg cfg-unfixed
+# ---- outbound USM under mbedTLS failure (review L2): IDF's mbedTLS sources, minimal config,
+# not instrumented (speed); usm.c and the test with ASan/UBSan and -Werror
+USM      := usm
+comma    := ,
+MBED     := $(IDF)/components/mbedtls/mbedtls
+MBED_SRCS := md.c md5.c sha1.c des.c aes.c platform_util.c
+MBED_DEFS := -I$(USM) -I$(MBED)/include -I$(MBED)/library -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"'
+USM_WRAP := mbedtls_md_info_from_type mbedtls_md_setup mbedtls_md_starts mbedtls_md_update mbedtls_md_finish \
+            mbedtls_md_hmac mbedtls_des_setkey_enc mbedtls_des_crypt_cbc mbedtls_aes_setkey_enc mbedtls_aes_crypt_cfb128
+
+$(OUT)/libmbed_usm.a: $(USM)/mbedtls_host_config.h | $(OUT)
+	mkdir -p $(OUT)/mbed
+	for f in $(MBED_SRCS); do $(CC) -std=gnu11 -O2 -w $(MBED_DEFS) -c $(MBED)/library/$$f -o $(OUT)/mbed/$${f%.c}.o || exit 1; done
+	rm -f $@ && ar rcs $@ $(addprefix $(OUT)/mbed/,$(MBED_SRCS:.c=.o))
+
+$(OUT)/test_usm: $(USM)/test_usm.c $(SRC)/usm.c $(SRC)/usm.h $(wildcard $(USM)/stubs/*.h $(USM)/stubs/freertos/*.h) $(OUT)/libmbed_usm.a | $(OUT)
+	$(CC) $(CFLAGS) -I$(USM)/stubs $(MBED_DEFS) $(USM)/test_usm.c $(SRC)/usm.c $(OUT)/libmbed_usm.a \
+	    $(addprefix -Wl$(comma)--wrap=,$(USM_WRAP)) -o $@
+
+usm: $(OUT)/test_usm
+	$(OUT)/test_usm
+
+all-tests: test lwip lwip-unpatched cfg cfg-unfixed usm
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: test lwip lwip-unpatched cfg cfg-unfixed all-tests clean
+.PHONY: test lwip lwip-unpatched cfg cfg-unfixed usm all-tests clean

@@ -18,6 +18,7 @@
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include "mdns.h"
+#include "mbedtls/platform_util.h"
 
 static const char *TAG = "trap";
 
@@ -48,6 +49,10 @@ typedef struct {
     int auth, priv;
     char auth_pass[65], priv_pass[65];
 } v3cred_t;
+
+/* cleanup handlers: wipe passwords and localized keys on every return from send_one() */
+static void wipe_cred(v3cred_t *c) { mbedtls_platform_zeroize(c, sizeof(*c)); }
+static void wipe_key(uint8_t (*k)[20]) { mbedtls_platform_zeroize(*k, sizeof(*k)); }
 
 typedef struct {
     bool used;
@@ -231,7 +236,10 @@ static size_t build_v3_msg(uint8_t *buf, size_t cap, int32_t msgid, bool reporta
     free(scoped);
     free(enc);
     if (w.overflow || s.overflow) return 0;
-    if (auth) usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos);
+    if (auth && !usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos)) {
+        memset(buf, 0, w.pos);   /* never send a frame without a valid digest */
+        return 0;
+    }
     return w.pos;
 }
 
@@ -646,7 +654,7 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
     }
 
     /* SNMPv3 */
-    v3cred_t c;
+    v3cred_t c __attribute__((cleanup(wipe_cred)));
     if (!get_cred(rcv, &c, res->msg, sizeof(res->msg))) return;
     cJSON_AddStringToObject(jr, "user", c.user);
     cJSON_AddStringToObject(jr, "security_level", level_name(&c));
@@ -688,9 +696,13 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
     for (int i = 0; i < elen; i++) sprintf(hex + 2 * i, "%02x", eid[i]);
     cJSON_AddStringToObject(jr, "engine_id", hex);
 
-    uint8_t akey[20], pkey[20];
-    usm_localize(c.auth, c.auth_pass, eid, elen, akey);
-    if (c.priv) usm_localize(c.auth, c.priv_pass, eid, elen, pkey);
+    uint8_t akey[20] __attribute__((cleanup(wipe_key)));
+    uint8_t pkey[20] __attribute__((cleanup(wipe_key))) = {0};
+    if (!usm_localize(c.auth, c.auth_pass, eid, elen, akey) ||
+        (c.priv && !usm_localize(c.auth, c.priv_pass, eid, elen, pkey))) {
+        snprintf(res->msg, sizeof(res->msg), "key localization failed");
+        return;
+    }
 
     int32_t reqid = rand_id();
     ber_w_t w;
@@ -705,7 +717,7 @@ static void send_one(int sock, const cJSON *rcv, const trap_t *t, int timeout_ms
         int32_t msgid = rand_id();
         size_t len = build_v3_msg(buf, MSG_MAX_SIZE, msgid, inform, eid, elen, boots, etime, c.user,
                                   c.auth, c.priv, akey, pkey, pdu, pdu_len);
-        if (!len) { snprintf(res->msg, sizeof(res->msg), "message too large / encryption failed"); return; }
+        if (!len) { snprintf(res->msg, sizeof(res->msg), "message too large, or encryption/authentication failed"); return; }
         rate_pace();
         res->attempts++;
         if (!send_to(sock, ip, port, buf, len)) { snprintf(res->msg, sizeof(res->msg), "sendto failed (errno %d)", errno); return; }
