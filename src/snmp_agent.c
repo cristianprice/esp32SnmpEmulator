@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "lwip/api.h"
 #include "lwip/udp.h"
 #include "lwip/tcpip.h"
@@ -89,8 +90,11 @@ static const struct snmp_mib *s_mibs[4];
 
 void snmpv3_get_engine_id(const char **id, u8_t *len) { *id = s_engine_id; *len = s_engine_len; }
 err_t snmpv3_set_engine_id(const char *id, u8_t len) { return ERR_VAL; }   /* read-only via SNMP */
-u32_t snmpv3_get_engine_boots(void) { return 1; }                          /* not persisted (flash policy) */
-void snmpv3_set_engine_boots(u32_t boots) { (void)boots; }
+/* snmpEngineBoots: persisted in NVS and incremented once per boot (lesson 16, review M7), so
+ * the engine time window of an authenticated v3 message never repeats after a reboot */
+static u32_t s_boots = 1;
+u32_t snmpv3_get_engine_boots(void) { return s_boots; }
+void snmpv3_set_engine_boots(u32_t boots) { s_boots = boots; }   /* lwIP: engine time wrapped */
 u32_t snmpv3_get_engine_time(void) { return (u32_t)(esp_timer_get_time() / 1000000); }
 void snmpv3_reset_engine_time(void) { }
 
@@ -534,7 +538,7 @@ static void snmp_task(void *arg)
                 continue;
             }
             snmp_traps_handle = conn;
-            ESP_LOGI(TAG, "agent listening on UDP %d", s_port);
+            ESP_LOGI(TAG, "agent listening on UDP %d (snmpEngineBoots %u)", s_port, (unsigned)s_boots);
         }
         if (s_rekey) rekey_pending();
         struct netbuf *buf = NULL;
@@ -547,8 +551,30 @@ static void snmp_task(void *arg)
     }
 }
 
+/* One NVS write per boot, from snmp_agent_start() on the app_main task (internal-RAM stack,
+ * lesson 11). RFC 3414: the counter stops at 2147483647. If NVS fails, boots stays 1 as before. */
+static void boots_init(void)
+{
+    nvs_handle_t h;
+    uint32_t b = 0;
+    esp_err_t e = nvs_open("snmp", NVS_READWRITE, &h);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "snmpEngineBoots not persisted (nvs_open: %s)", esp_err_to_name(e));
+        return;
+    }
+    e = nvs_get_u32(h, "boots", &b);
+    if (e != ESP_OK && e != ESP_ERR_NVS_NOT_FOUND) b = 0;
+    if (b < 0x7FFFFFFFu) b++;
+    e = nvs_set_u32(h, "boots", b);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    if (e != ESP_OK) ESP_LOGW(TAG, "snmpEngineBoots %u not saved: %s", (unsigned)b, esp_err_to_name(e));
+    s_boots = b;
+}
+
 void snmp_agent_start(void)
 {
+    boots_init();
     s_port = cfg_int("agent.port", 161);
     snmp_threadsync_init(&snmp_mib2_lwip_locks, snmp_mib2_lwip_synchronizer);
     snmp_mib2_set_sysdescr(s_sysdescr, &s_sysdescr_len);
