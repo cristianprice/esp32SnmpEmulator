@@ -2,19 +2,27 @@
 
 Ported from SimStation tools/fw_version.py. ESP-IDF fixes the app version at CMake configure
 time, and PlatformIO re-runs CMake only when a CMakeLists.txt or sdkconfig changes, so the
-label went stale. This pre-script writes `git describe --always --tags --dirty` to
+label went stale. This pre-script writes `git describe --always --tags` (plus "-dirty" for
+uncommitted tracked edits other than the per-target dependencies.lock) to
 .pio/fw_version.txt (inside the ignored build tree, so no .gitignore change is needed; the
 root CMakeLists.txt reads it into PROJECT_VER) and, when the value changed, touches the root
-CMakeLists.txt so PlatformIO reconfigures. Only tracked changes make the label "-dirty".
+CMakeLists.txt so PlatformIO reconfigures.
 """
 import os
 import subprocess
 
 
 def update(project_dir):
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=project_dir, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
     try:
-        ver = subprocess.run(["git", "describe", "--always", "--tags", "--dirty"], cwd=project_dir,
-                             capture_output=True, text=True, check=True).stdout.strip()
+        ver = git("describe", "--always", "--tags")
+        # "-dirty" only for tracked edits; dependencies.lock is rewritten by every build for
+        # its target (esp32c3 / esp32s3), so it must not mark a clean commit as dirty.
+        if git("status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)dependencies.lock"):
+            ver += "-dirty"
     except (OSError, subprocess.CalledProcessError):
         ver = "unknown"
     ver = ver[:31]   # esp_app_desc_t.version is char[32]

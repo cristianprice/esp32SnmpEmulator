@@ -5,8 +5,10 @@
 H3: send POST /mcp headers with Content-Length 16000 and then nothing. The server must close
     the socket within 30 s + 8 s (+ one 10 s receive timeout), and a get_status sent meanwhile
     must be answered by then (before the fix it waited until the client gave up).
-L7: request get_config with a 256-byte receive buffer and read one byte per second. The server
-    must give up after 30 s + 1 s per 2 KB of the reply (+ 10 s), and get_status must answer.
+L7: request a reply larger than lwIP's TCP send buffer (walk with max 200, ~16 KB) with a
+    256-byte receive buffer and read one byte per second. The server must give up after
+    30 s + 1 s per 2 KB of the reply (+ 10 s): get_status must answer and the slow socket
+    must be closed by the device.
 """
 import socket
 import threading
@@ -47,36 +49,51 @@ s.close()
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256)
 s.connect((host, port))
-body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_config","arguments":{}}}'
+body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"walk","arguments":{"max":200}}}'
 s.sendall(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
           % (len(body), body))
-stop = threading.Event()
-got = []
+data = bytearray()
 
 
 def slow_read():
     s.settimeout(5)
-    t0 = time.monotonic()
-    while not stop.is_set():
+    while True:
         try:
             b = s.recv(1)
         except socket.timeout:
             continue
         except OSError:
-            break
+            return
         if not b:
-            break
-        got.append(b)
+            return
+        data.extend(b)
         time.sleep(1)
-    got.append(time.monotonic() - t0)
 
 
-th = threading.Thread(target=slow_read)
+th = threading.Thread(target=slow_read, daemon=True)
 th.start()
 time.sleep(2)
 dt, _ = timed_status(host, port, timeout=180)
 ck(dt <= 30 + 64 + 10, "get_status during a 1 B/s reader answered in %.1f s" % dt)
-stop.set()
-th.join()
+# The device has given up on the slow reader by now: drain fast and expect EOF/reset with
+# fewer body bytes than the advertised Content-Length.
+th.join(timeout=0)
+s.settimeout(15)
+try:
+    while True:
+        b = s.recv(4096)
+        if not b:
+            break
+        data.extend(b)
+except OSError:
+    pass
+CRLF = bytes([13, 10])
+head, _, rest = bytes(data).partition(CRLF + CRLF)
+length = None
+for line in head.split(CRLF):
+    if line.lower().startswith(b"content-length:"):
+        length = int(line.split(b":", 1)[1])
+ck(length is None or len(rest) < length,
+   "device cut the slow reader off (%d of %s body bytes)" % (len(rest), length))
 s.close()
 ck.done()
