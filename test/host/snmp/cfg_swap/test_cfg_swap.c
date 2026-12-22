@@ -147,6 +147,27 @@ int main(void)
     printf("test_cfg_swap: %d changes rejected under allocation failure, %d accepted\n", rejected, accepted);
     CHECK(rejected >= 3 && accepted == 1);
     CHECK(mib_instance_count() == 7);
+#ifndef UNFIXED
+    /* fix/all merge: robustness H2's depth check runs first in validate_root(), before the
+     * MIB view is built (H5). A candidate nested 20 levels deep is refused, and the live tree
+     * and view stay as they are. */
+    {
+        cJSON *cand = cJSON_Duplicate(cfg_root(), true);
+        cJSON *node = cand;
+        for (int i = 0; i < 20; i++) {
+            cJSON *child = cJSON_CreateObject();
+            cJSON_AddItemToObject(node, "x", child);
+            node = child;
+        }
+        char err[160] = "";
+        bool ok = cfg_replace(cand, CFG_CH_MIB, err, sizeof(err));
+        CHECK(!ok);
+        CHECK(strstr(err, "nested deeper") != NULL);
+        if (!ok) cJSON_Delete(cand);
+        CHECK(read_temp() == expect);
+        CHECK(mib_instance_count() == 7);
+    }
+#endif
     printf("test_cfg_swap: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

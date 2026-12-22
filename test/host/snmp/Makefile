@@ -78,9 +78,9 @@ CS_FLAGS := -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize=shift -
             -I$(CS)/stubs -I$(CJSON) -I$(LP) -I$(LWIP)/src/include -I$(LWIP)/contrib/ports/unix/port/include -I$(LWIPSNMP)
 CS_COMMON := $(SRC)/mib_value.c $(SRC)/ber.c $(LWIPSNMP)/snmp_core.c $(LWIP)/src/core/def.c $(CS)/test_cfg_swap.c
 
-$(OUT)/test_cfg_swap: $(SRC)/config_store.c $(SRC)/mib.c $(SRC)/mib.h $(SRC)/v3_limits.c $(CS_COMMON) $(OUT)/cJSON.o | $(OUT)
+$(OUT)/test_cfg_swap: $(SRC)/config_store.c $(SRC)/mib.c $(SRC)/mib.h $(SRC)/v3_limits.c $(SRC)/json_depth.c $(CS_COMMON) $(OUT)/cJSON.o | $(OUT)
 	$(CC) $(CS_FLAGS) -I$(SRC) -include $(CS)/stubs/tfail.h -c $(SRC)/mib.c -o $(OUT)/cs_mib.o
-	$(CC) $(CS_FLAGS) -I$(SRC) $(SRC)/config_store.c $(SRC)/v3_limits.c $(CS_COMMON) $(OUT)/cs_mib.o $(OUT)/cJSON.o -o $@
+	$(CC) $(CS_FLAGS) -I$(SRC) $(SRC)/config_store.c $(SRC)/v3_limits.c $(SRC)/json_depth.c $(CS_COMMON) $(OUT)/cs_mib.o $(OUT)/cJSON.o -o $@
 
 # the same test against config_store.c/mib.c of $(BASE) (main before this branch)
 $(OUT)/test_cfg_unfixed: $(CS_COMMON) $(OUT)/cJSON.o | $(OUT)
