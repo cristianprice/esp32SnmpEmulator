@@ -2,6 +2,7 @@
 # ESP-IDF package installed:
 #   make test            unit tests of the portable agent code (ASan/UBSan):
 #                        test_peek: malformed-frame corpus through the pre-parse (review H1)
+#                        test_v3_limits: engine ID + user name limits (review H6)
 #   make lwip            lwIP's SNMP parser as the device builds it (lwip_patched/snmp_msg.c):
 #                        oversize v3 header fields are parse errors (review C1), the request
 #                        check hook binds lwIP to the pre-parse (H1, incl. a differential fuzz)
@@ -13,6 +14,7 @@ SRC     := $(ROOT)/src
 IDF     ?= $(HOME)/.platformio/packages/framework-espidf
 OUT     ?= /tmp/emu_snmp_host
 CC      ?= gcc
+CJSON   := $(IDF)/components/json/cJSON
 CFLAGS  := -std=gnu11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
            -D_GNU_SOURCE -I$(SRC) -I.
 
@@ -32,8 +34,15 @@ $(OUT):
 $(OUT)/test_peek: test_peek.c $(SRC)/snmp_peek.c $(SRC)/snmp_peek.h snmp_frames.h | $(OUT)
 	$(CC) $(CFLAGS) test_peek.c $(SRC)/snmp_peek.c -o $@
 
-test: $(OUT)/test_peek
+$(OUT)/cJSON.o: $(CJSON)/cJSON.c | $(OUT)
+	$(CC) -std=gnu11 -g -O1 -fsanitize=address,undefined -c $< -o $@
+
+$(OUT)/test_v3_limits: test_v3_limits.c $(SRC)/v3_limits.c $(SRC)/v3_limits.h $(OUT)/cJSON.o | $(OUT)
+	$(CC) $(CFLAGS) -I$(CJSON) test_v3_limits.c $(SRC)/v3_limits.c $(OUT)/cJSON.o -o $@
+
+test: $(OUT)/test_peek $(OUT)/test_v3_limits
 	$(OUT)/test_peek
+	$(OUT)/test_v3_limits
 
 $(OUT)/snmp_peek.o: $(SRC)/snmp_peek.c $(SRC)/snmp_peek.h | $(OUT)
 	$(CC) $(CFLAGS) -c $(SRC)/snmp_peek.c -o $@

@@ -24,13 +24,14 @@
 #include "mib.h"
 #include "ber.h"
 #include "snmp_peek.h"
+#include "v3_limits.h"
 
 static const char *TAG = "snmp";
 
 #define MAX_USERS 8
 
 typedef struct {
-    char name[33];
+    char name[V3_NAME_MAX + 1];   /* only users that fit the usmUserTable limits (review H6) */
     snmpv3_auth_algo_t auth;
     snmpv3_priv_algo_t priv;
     uint8_t auth_key[20];
@@ -115,7 +116,8 @@ err_t snmpv3_get_user_storagetype(const char *username, snmpv3_user_storagetype_
 err_t snmpv3_get_username(char *username, u8_t index)
 {
     if (index >= s_nusers) return ERR_VAL;
-    strcpy(username, s_users[index].name);
+    /* lwIP's buffer is char username[32] (snmp_snmpv2_usm.c); names are <= 31 (review H6) */
+    strlcpy(username, s_users[index].name, 32);
     return ERR_OK;
 }
 
@@ -199,9 +201,16 @@ static void apply_users(void)
     int64_t t0 = esp_timer_get_time();
     cJSON_ArrayForEach(u, users) {
         if (s_nusers >= MAX_USERS) break;
+        const char *name = cfg_str_of(u, "name", "");
+        if (!v3_user_fits(s_engine_len, name)) {
+            /* never handed to lwIP: its usmUserTable walk would overflow the stack (review H6) */
+            ESP_LOGW(TAG, "v3 user '%s' disabled: engine ID (%u bytes) + name must be <= %d bytes", name,
+                     (unsigned)s_engine_len, V3_ENGINE_ID_NAME_MAX);
+            continue;
+        }
         v3_user_t *d = &s_users[s_nusers++];
         memset(d, 0, sizeof(*d));
-        strlcpy(d->name, cfg_str_of(u, "name", ""), sizeof(d->name));
+        strlcpy(d->name, name, sizeof(d->name));
         const char *auth = cfg_str_of(u, "auth", "none");
         const char *priv = cfg_str_of(u, "priv", "none");
         d->auth = !strcmp(auth, "md5") ? SNMP_V3_AUTH_ALGO_MD5 : !strcmp(auth, "sha") ? SNMP_V3_AUTH_ALGO_SHA : SNMP_V3_AUTH_ALGO_INVAL;

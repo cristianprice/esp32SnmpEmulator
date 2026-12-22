@@ -15,6 +15,7 @@
 #include "snmp_types.h"
 #include "events.h"
 #include "http_sim.h"
+#include "v3_limits.h"
 
 static const char *TAG = "cfg";
 
@@ -378,7 +379,10 @@ esp_err_t cfg_init(void)
 bool cfg_replace(cJSON *candidate, unsigned changes, char *err, size_t n)
 {
     cfg_lock();
-    if (!cfg_validate(candidate, err, n) || !apply_http_config(candidate, err, n)) {
+    /* v3 user name limits (review H6) apply to new and changed users and to engine ID changes;
+     * a stored user that does not fit is only disabled (see v3_limits.h) */
+    if (!cfg_validate(candidate, err, n) || !v3_check_user_limits(candidate, s_root, err, n) ||
+        !apply_http_config(candidate, err, n)) {
         cfg_unlock();
         return false;
     }
