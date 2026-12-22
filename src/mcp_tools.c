@@ -13,6 +13,7 @@
 #include "http_payload.h"
 #include "http_sim.h"
 #include "http_tls.h"
+#include "mcp_limits.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -937,6 +938,15 @@ static cJSON *t_restore_mib2(const cJSON *a, char *err, size_t n)
 
 static cJSON *t_send_trap(const cJSON *a, char *err, size_t n)
 {
+    /* send_trap runs on the only MCP task; refuse calls whose worst case (every inform timing
+     * out) would block MCP for longer than the budget (M1). */
+    int64_t worst = mcp_trap_budget_ms(a);
+    if (worst > MCP_TOOL_BUDGET_MS) {
+        snprintf(err, n, "worst case %lld s (receivers x attempts x timeout_ms, plus name lookups) exceeds the %d s "
+                 "per-call limit; use fewer receivers or retries, a smaller timeout_ms, or IP addresses",
+                 (long long)((worst + 999) / 1000), MCP_TOOL_BUDGET_MS / 1000);
+        return NULL;
+    }
     return trap_send(a, err, n);
 }
 
@@ -1066,7 +1076,8 @@ static cJSON *t_set_wifi(const cJSON *a, char *err, size_t n)
     if (!ssid || !*ssid) { snprintf(err, n, "'ssid' required"); return NULL; }
     const cJSON *w = cJSON_GetObjectItemCaseSensitive(a, "wait_s");
     int wait = cJSON_IsNumber(w) ? w->valueint : 0;
-    if (wait < 0 || wait > 60) wait = 0;
+    if (wait < 0) wait = 0;
+    if (wait > MCP_WIFI_WAIT_MAX_S) wait = MCP_WIFI_WAIT_MAX_S;   /* blocks the MCP task (M1) */
     if (!net_set_wifi(ssid, astr(a, "password") ? astr(a, "password") : "", astr(a, "hostname"), wait, err, n)) return NULL;
     return wait ? msg("connected to '%s'", ssid)
                 : msg("credentials stored; connecting to '%s' (falls back to hotspot if it fails). "
@@ -1178,7 +1189,7 @@ static const tool_t s_tools[] = {
     {"restore_mib2", "Remove a MIB-II override so the live lwIP data is served again.",
      "{\"type\":\"object\",\"properties\":{\"object\":{\"type\":\"string\",\"description\":\"name or OID of the override\"}},\"required\":[\"object\"]}", t_restore_mib2, true},
 
-    {"send_trap", "Send an SNMP trap/inform NOW to the given receivers (the device never sends traps on its own). v2c/v3 include sysUpTime.0 and snmpTrapOID.0 automatically; v1 fields are derived per RFC 3584. Varbinds: {ref} reads the current value, {ref|oid, type?, value} sends a literal. v3: user = configured agent user, or give auth/auth_pass/priv/priv_pass inline. Max 50 receivers per call, paced at 10/s.",
+    {"send_trap", "Send an SNMP trap/inform NOW to the given receivers (the device never sends traps on its own). v2c/v3 include sysUpTime.0 and snmpTrapOID.0 automatically; v1 fields are derived per RFC 3584. Varbinds: {ref} reads the current value, {ref|oid, type?, value} sends a literal. v3: user = configured agent user, or give auth/auth_pass/priv/priv_pass inline. Max 50 receivers per call, paced at 10/s. The call is refused when its worst case (every inform timing out on every retry, plus host-name lookups) exceeds 20 s.",
      "{\"type\":\"object\",\"properties\":{"
      "\"oid\":{\"type\":\"string\",\"description\":\"trap OID or coldStart|warmStart|linkDown|linkUp|authenticationFailure\"},"
      "\"varbinds\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"value\":{}}}},"
@@ -1208,8 +1219,8 @@ static const tool_t s_tools[] = {
     {"get_v3_engine", "The agent's SNMPv3 engine ID, boots and time.", S_EMPTY, t_get_v3_engine, false},
 
     {"get_wifi", "WiFi state: mode (STA/hotspot), SSID, IP, RSSI, hostname.", S_EMPTY, t_get_wifi, false},
-    {"set_wifi", "Store new WiFi credentials (NVS) and connect. Falls back to the hotspot on failure. wait_s>0 blocks until connected/failed.",
-     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":60}},\"required\":[\"ssid\"]}", t_set_wifi, true, true},
+    {"set_wifi", "Store new WiFi credentials (NVS) and connect. Falls back to the hotspot on failure. wait_s>0 blocks until connected/failed (at most 15 s; larger values are capped).",
+     "{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"password\":{\"type\":\"string\"},\"hostname\":{\"type\":\"string\"},\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":15}},\"required\":[\"ssid\"]}", t_set_wifi, true, true},
     {"reboot", "Restart the device in 1 s (unsaved RAM config is lost).", S_EMPTY, t_reboot, true},
 };
 #define TOOLS_N (sizeof(s_tools) / sizeof(s_tools[0]))

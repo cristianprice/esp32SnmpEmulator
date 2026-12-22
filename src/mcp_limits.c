@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <string.h>
+#include <strings.h>
 #include "mcp_limits.h"
 
 int64_t mcp_io_deadline_us(int64_t now_us, size_t len)
@@ -32,4 +34,61 @@ int mcp_batch_check(const cJSON *batch, char *err, size_t n)
         return -32600;
     }
     return 0;
+}
+
+static const char *str_of(const cJSON *o, const char *k, const char *def)
+{
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(o, k);
+    return cJSON_IsString(j) ? j->valuestring : def;
+}
+
+static int int_of(const cJSON *o, const char *k, int def)
+{
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(o, k);
+    return cJSON_IsNumber(j) ? j->valueint : def;
+}
+
+/* dotted-quad literal: needs no lookup */
+static bool ipv4_literal(const char *h)
+{
+    int dots = 0, digits = 0;
+    for (; *h; h++) {
+        if (*h == '.') {
+            if (!digits) return false;
+            dots++;
+            digits = 0;
+        } else if (*h >= '0' && *h <= '9') {
+            if (++digits > 3) return false;
+        } else {
+            return false;
+        }
+    }
+    return dots == 3 && digits;
+}
+
+int64_t mcp_trap_budget_ms(const cJSON *args)
+{
+    const cJSON *rcvs = cJSON_GetObjectItemCaseSensitive(args, "receivers");
+    const int64_t timeout = int_of(args, "timeout_ms", 1500);
+    const int64_t retries = int_of(args, "retries", 2);
+    if (!cJSON_IsArray(rcvs) || timeout < 100 || timeout > 10000 || retries < 0 || retries > 5) return 0;
+    int64_t total = 0;
+    const cJSON *r;
+    cJSON_ArrayForEach(r, rcvs) {
+        const char *host = str_of(r, "host", NULL);
+        if (!host) continue;   /* rejected per receiver without any wait */
+        size_t l = strlen(host);
+        if (!ipv4_literal(host)) total += (l > 6 && !strcasecmp(host + l - 6, ".local")) ? TRAP_MDNS_MS : TRAP_DNS_MS;
+        const bool inform = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "inform"));
+        const bool v3 = !strcmp(str_of(r, "version", "v2c"), "v3");
+        if (v3) total += TRAP_V3_KEYS_MS;
+        if (!inform) {
+            total += TRAP_PACE_MS;
+            continue;
+        }
+        int64_t waits = retries + 1;
+        if (v3) waits += (retries + 1) + 1;   /* discovery, resync */
+        total += waits * (timeout + TRAP_PACE_MS);
+    }
+    return total;
 }

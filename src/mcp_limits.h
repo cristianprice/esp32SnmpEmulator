@@ -27,3 +27,17 @@ mcp_body_t mcp_recv_body(char *buf, size_t len, mcp_recv_fn recv, mcp_now_fn now
 #define MCP_MAX_BATCH 20
 /* 0 when the batch may run, else the JSON-RPC error code (-32600) with a message in err. */
 int mcp_batch_check(const cJSON *batch, char *err, size_t n);
+
+/* Long work inside the MCP task (M1, lesson 4). */
+#define MCP_TOOL_BUDGET_MS  20000   /* worst-case wall time of one send_trap call */
+#define MCP_WIFI_WAIT_MAX_S 15      /* set_wifi wait_s cap */
+/* Worst-case duration of send_trap with these arguments, mirroring trap_sender.c: defaults
+ * timeout_ms 1500 / retries 2; an inform waits up to (retries + 1) times; a v3 inform adds an
+ * engine-discovery exchange of (retries + 1) waits and one notInTimeWindow resync; every
+ * datagram is paced at 10/s; a v3 receiver localizes two keys; a host name is resolved per
+ * receiver (mDNS 2 s, DNS estimated at 10 s). Returns 0 for arguments trap_send rejects. */
+#define TRAP_PACE_MS     100
+#define TRAP_V3_KEYS_MS  1000
+#define TRAP_MDNS_MS     2000
+#define TRAP_DNS_MS      10000
+int64_t mcp_trap_budget_ms(const cJSON *args);
