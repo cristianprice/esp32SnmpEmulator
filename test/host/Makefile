@@ -9,7 +9,7 @@ CFLAGS := -std=gnu11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -
           -fno-sanitize-recover=all -I$(SRC) -I$(CJSON_DIR) -DDATA_CONFIG='"../../data/config.json"'
 OUT := build
 
-TESTS := test_json_depth test_http_sim_path
+TESTS := test_json_depth test_mcp_limits test_http_sim_path
 
 all: $(addprefix $(OUT)/,$(TESTS))
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$(OUT)/$$t; done
@@ -21,6 +21,9 @@ $(OUT)/cJSON.o: $(CJSON_DIR)/cJSON.c | $(OUT)
 	$(CC) $(filter-out -Werror -Wextra,$(CFLAGS)) -c $< -o $@
 
 $(OUT)/test_json_depth: test_json_depth.c $(SRC)/json_depth.c $(OUT)/cJSON.o | $(OUT)
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(OUT)/test_mcp_limits: test_mcp_limits.c $(SRC)/mcp_limits.c $(OUT)/cJSON.o | $(OUT)
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(OUT)/test_http_sim_path: ../../tests/http_sim_path_test.c $(SRC)/http_sim_path.c | $(OUT)

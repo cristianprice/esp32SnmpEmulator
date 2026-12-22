@@ -6,8 +6,10 @@
 #include "events.h"
 #include "http_payload.h"
 #include "json_depth.h"
+#include "mcp_limits.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_random.h"
 #include "mdns.h"
 
@@ -142,6 +144,14 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *body)
     return e;
 }
 
+static int body_recv(void *ctx, char *buf, size_t n)
+{
+    int r = httpd_req_recv(ctx, buf, n);
+    return r == HTTPD_SOCK_ERR_TIMEOUT ? MCP_RECV_TIMEOUT : r;
+}
+
+static int64_t now_us(void) { return esp_timer_get_time(); }
+
 static esp_err_t mcp_post(httpd_req_t *req)
 {
     if (req->content_len > MAX_BODY) {
@@ -151,12 +161,14 @@ static esp_err_t mcp_post(httpd_req_t *req)
     char *buf = req->content_len >= HTTP_PAYLOAD_CHUNK ?
                 http_buffer_alloc(req->content_len + 1) : malloc(req->content_len + 1);
     if (!buf) return httpd_resp_send_500(req);
-    size_t got = 0;
-    while (got < req->content_len) {
-        int r = httpd_req_recv(req, buf + got, req->content_len - got);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (r <= 0) { free(buf); return ESP_FAIL; }
-        got += r;
+    /* Overall body deadline: a client that sends nothing, or one byte per socket timeout,
+     * must not hold the only MCP task (H3). ESP_FAIL closes the socket. */
+    size_t got = req->content_len;
+    mcp_body_t body = mcp_recv_body(buf, got, body_recv, now_us, req);
+    if (body != MCP_BODY_OK) {
+        if (body == MCP_BODY_DEADLINE) ESP_LOGW(TAG, "request body not received in time; closing");
+        free(buf);
+        return ESP_FAIL;
     }
     buf[got] = 0;
     /* cJSON recursion on a deeply nested body would overflow this task's stack (H2). */
