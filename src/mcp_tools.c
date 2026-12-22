@@ -14,6 +14,7 @@
 #include "http_sim.h"
 #include "http_tls.h"
 #include "mcp_limits.h"
+#include "sys_health.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -422,6 +423,8 @@ static cJSON *t_get_status(const cJSON *a, char *err, size_t n)
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(o, "heap_free", esp_get_free_heap_size());
     cJSON_AddNumberToObject(o, "heap_min", esp_get_minimum_free_heap_size());
+    cJSON_AddItemToObject(o, "heap_internal", sys_health_heap_json());
+    cJSON_AddItemToObject(o, "tasks", sys_health_tasks_json());
     cJSON_AddItemToObject(o, "network", net_status_json());
     cJSON_AddItemToObject(o, "snmp", snmp_agent_stats_json());
     cJSON_AddItemToObject(o, "traps", trap_stats_json());
@@ -1121,7 +1124,7 @@ typedef struct {
 } tool_t;
 
 static const tool_t s_tools[] = {
-    {"get_status", "Device status: uptime, heap, network, SNMP counters, trap counters, config source and unsaved-changes flag.", S_EMPTY, t_get_status, false},
+    {"get_status", "Device status: uptime, heap (internal RAM free/minimum/largest block), task stack high-water marks (stack_free_min in bytes; low = under 1 KB), network, SNMP counters, trap counters, config source and unsaved-changes flag.", S_EMPTY, t_get_status, false},
     {"get_config", "Return the RAM configuration (or one section). v3 passwords are masked as ********.",
      "{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"enum\":[\"device\",\"agent\",\"mib\",\"display\",\"logging\",\"mcp\",\"http_sim\"]}}}", t_get_config, false},
     {"update_config", "Apply an RFC 7396 JSON merge patch to the config (whole config or one section). Validated before it is applied; RAM only until save_config. Masked passwords (********) keep their current value.",
