@@ -13,6 +13,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_app_desc.h"
 #include "esp_random.h"
 #include "mdns.h"
 
@@ -104,7 +105,7 @@ static cJSON *handle(const cJSON *req, bool *initialized)
         cJSON_AddBoolToObject(cJSON_AddObjectToObject(caps, "tools"), "listChanged", false);
         cJSON *si = cJSON_AddObjectToObject(r, "serverInfo");
         cJSON_AddStringToObject(si, "name", "esp32SnmpEmulator");
-        cJSON_AddStringToObject(si, "version", "0.1.0");
+        cJSON_AddStringToObject(si, "version", esp_app_get_description()->version);
         cJSON_AddStringToObject(r, "instructions", INSTRUCTIONS);
         *initialized = true;
         ESP_LOGI(TAG, "initialize (protocol %s)", ver);

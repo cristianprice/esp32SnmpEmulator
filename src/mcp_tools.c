@@ -19,6 +19,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_idf_version.h"
+#include "esp_app_desc.h"
 
 static const char *TAG = "mcp";
 
@@ -418,7 +419,9 @@ static cJSON *snapshot(const snmp_oid_t *obj, char *err, size_t n)
 static cJSON *t_get_status(const cJSON *a, char *err, size_t n)
 {
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "firmware", "esp32SnmpEmulator 0.1.0");
+    char fw[64];
+    snprintf(fw, sizeof(fw), "esp32SnmpEmulator %s", esp_app_get_description()->version);
+    cJSON_AddStringToObject(o, "firmware", fw);
     cJSON_AddStringToObject(o, "idf", esp_get_idf_version());
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(o, "heap_free", esp_get_free_heap_size());
