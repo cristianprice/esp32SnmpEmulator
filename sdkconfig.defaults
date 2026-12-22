@@ -20,7 +20,8 @@ CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 
 # Networking: each HTTP server instance uses three sockets before clients connect.
 # Reserve slots for SNMP/traps and for staging a listener during a port change.
-CONFIG_LWIP_MAX_SOCKETS=24
+# src/socket_budget.h counts the worst case (25 on the C3) and checks it at compile time.
+CONFIG_LWIP_MAX_SOCKETS=26
 CONFIG_LWIP_LOCAL_HOSTNAME="snmpsim"
 
 # LittleFS

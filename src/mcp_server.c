@@ -10,6 +10,7 @@
 #include "http_payload.h"
 #include "json_depth.h"
 #include "mcp_limits.h"
+#include "socket_budget.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -282,7 +283,7 @@ void mcp_server_start(void)
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
     c.server_port = port;
     c.stack_size = 12288;
-    c.max_open_sockets = 4;
+    c.max_open_sockets = SOCK_MCP_CLIENTS;   /* counted in socket_budget.h */
     c.lru_purge_enable = true;
     c.recv_wait_timeout = 10;
     c.send_wait_timeout = 10;
