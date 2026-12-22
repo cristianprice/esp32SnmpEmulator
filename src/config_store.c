@@ -15,6 +15,7 @@
 #include "snmp_types.h"
 #include "events.h"
 #include "http_sim.h"
+#include "json_depth.h"   /* fix/robustness H2 */
 
 static const char *TAG = "cfg";
 
@@ -217,6 +218,8 @@ const char *cfg_str_of(const cJSON *obj, const char *key, const char *def)
 bool cfg_validate(const cJSON *root, char *err, size_t n)
 {
     if (!cJSON_IsObject(root)) ERR("config must be a JSON object");
+    /* fix/robustness H2: whatever is installed (and so can be saved) must load again at boot. */
+    if (json_tree_too_deep(root, JSON_MAX_DEPTH)) ERR("config nested deeper than %d levels", JSON_MAX_DEPTH);
     const cJSON *sec;
 
     if (!opt_object(root, "device", &sec, err, n)) return false;
@@ -300,6 +303,11 @@ static char *read_file(const char *path, char *err, size_t n)
 
 static cJSON *parse_and_validate(const char *text, char *err, size_t n)
 {
+    /* fix/robustness H2: never recurse into a hostile file; the caller falls back to defaults. */
+    if (json_too_deep(text, strlen(text), JSON_MAX_DEPTH)) {
+        snprintf(err, n, "JSON nested deeper than %d levels", JSON_MAX_DEPTH);
+        return NULL;
+    }
     const char *where = NULL;
     cJSON *root = cJSON_ParseWithOpts(text, &where, false);
     if (!root) {
@@ -546,7 +554,8 @@ bool cfg_payload_can_remove(const char *id, char *err, size_t n)
     struct stat st;
     if (stat(CFG_PATH, &st) != 0 && errno == ENOENT) return true;
     char *text = read_file(CFG_PATH, err, n);
-    cJSON *saved = text ? cJSON_ParseWithOpts(text, NULL, true) : NULL;
+    cJSON *saved = text && !json_too_deep(text, strlen(text), JSON_MAX_DEPTH) ? /* fix/robustness H2 */
+                   cJSON_ParseWithOpts(text, NULL, true) : NULL;
     free(text);
     if (!cJSON_IsObject(saved)) {
         cJSON_Delete(saved);

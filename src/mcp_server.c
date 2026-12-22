@@ -5,6 +5,7 @@
 #include "config_store.h"
 #include "events.h"
 #include "http_payload.h"
+#include "json_depth.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -158,6 +159,12 @@ static esp_err_t mcp_post(httpd_req_t *req)
         got += r;
     }
     buf[got] = 0;
+    /* cJSON recursion on a deeply nested body would overflow this task's stack (H2). */
+    if (json_too_deep(buf, got, JSON_MAX_DEPTH)) {
+        free(buf);
+        ESP_LOGW(TAG, "JSON-RPC body nested deeper than %d", JSON_MAX_DEPTH);
+        return send_json(req, rpc_error(NULL, -32700, "parse error: JSON nested too deeply"));
+    }
     cJSON *in = cJSON_Parse(buf);
     free(buf);
     if (!in) {
